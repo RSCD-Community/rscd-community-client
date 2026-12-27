@@ -602,6 +602,24 @@ public class Script extends Methods {
       this.HopServer(world);
    }
 
+   /** The next world up, wrapping to the lowest. */
+   public void hop() {
+      this.HopServer();
+   }
+
+   /**
+    * Every world this server runs, ascending. Only the current world until
+    * the client's world list has loaded, so a "visit every world" loop over
+    * this degrades to staying put rather than hopping into nothing.
+    */
+   public int[] getWorlds() {
+      return this.GetWorlds();
+   }
+
+   public int getWorldCount() {
+      return this.GetWorldCount();
+   }
+
    /* ================= movement ================= */
 
    public void walkTo(int x, int y) {

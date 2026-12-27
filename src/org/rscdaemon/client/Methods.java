@@ -224,7 +224,10 @@ public abstract class Methods {
    /** Changes to the given world */
    public final boolean ChangeWorld(int i) {
       /* login() drops the current socket itself, so there is no logout to
-         sequence first. How many worlds exist is now a property of whichever
+         sequence first -- but it must not run here while the game is live:
+         this is the script's thread, and the game tick would be using the
+         connection login() is replacing. In game, the tick does the hop
+         (mudclient.pendingHop). How many worlds exist is now a property of whichever
          server was chosen on the Worlds screen rather than a fact about ours,
          so only "not a world number at all" is refused here; a world the
          server does not run fails at the connection with a real message. */
@@ -232,7 +235,18 @@ public abstract class Methods {
          return false;
       }
 
-      this.rs.login(this.rs.username, this.rs.password, i, false);
+      /* AutoLogin follows the hop: a drop on the new world reconnects to the
+         new world, not the one the session started on. */
+      if (this.rs.loggedIn == 1 && i != this.rs.theworld) {
+         this.rs.hopFrom = this.rs.theworld;
+      }
+      this.rs.currentWorld = i;
+
+      if (this.rs.loggedIn == 1) {
+         this.rs.pendingHop = i;
+      } else {
+         this.rs.login(this.rs.username, this.rs.password, i, false);
+      }
       return true;
    }
 
@@ -279,10 +293,40 @@ public abstract class Methods {
       this.rs.login(user, pass, this.rs.theworld == 0 ? 1 : this.rs.theworld, false);
    }
 
+   /**
+    * The worlds this server runs, ascending, from the world list. Just the
+    * current world until the list has answered, so looping over it is always
+    * safe.
+    */
+   public final int[] GetWorlds() {
+      return this.rs.serverWorlds();
+   }
+
+   /** How many worlds this server runs; 1 until the world list says otherwise. */
+   public final int GetWorldCount() {
+      return this.rs.serverWorlds().length;
+   }
+
    /** Hops to the next server */
    public final void HopServer() {
-      /* Two worlds, so hopping is a toggle. */
-      this.HopServer(this.rs.theworld == 1 ? 2 : 1);
+      /* The next world up, wrapping to the lowest. With a single known world
+         it stays the old 1<->2 toggle, which is what scripts written for the
+         two-world server expect. */
+      int[] worlds = this.rs.serverWorlds();
+      if (worlds.length < 2) {
+         this.HopServer(this.rs.theworld == 1 ? 2 : 1);
+         return;
+      }
+
+      int next = worlds[0];
+      for (int world : worlds) {
+         if (world > this.rs.theworld) {
+            next = world;
+            break;
+         }
+      }
+
+      this.HopServer(next);
    }
 
    /** Hops to the given world */
@@ -1193,6 +1237,33 @@ public abstract class Methods {
     */
    public final void SetAutocast(boolean on) {
       this.rs.autocastEnabled = on;
+   }
+
+   /** The spell the built-in autocast repeats, or -1 if none has been picked. */
+   public final int GetAutocastSpell() {
+      return this.rs.lastCastSpell;
+   }
+
+   /**
+    * Picks the spell the built-in autocast repeats, the same as a player
+    * casting it by hand would.
+    *
+    * A script's own casts (CastOnNpc, CastOnPlayer) go straight to the server
+    * and never pass through the menu, so they do not change it: autocast goes
+    * on repeating whatever was last clicked by hand. A script that casts its
+    * opener and leaves the rest to autocast must say which spell that is, or
+    * every shot after the first is the player's old pick. The target is left
+    * alone -- swapping spells mid-fight keeps the aim. Returns false, and
+    * changes nothing, for an id that is not a spell.
+    */
+   public final boolean SetAutocastSpell(int spell) {
+      SpellDef def = spell < 0 ? null : EntityHandler.getSpellDef(spell);
+      if (def == null) {
+         return false;
+      }
+      this.rs.lastCastSpell = spell;
+      this.rs.lastCastSpellName = def.getName();
+      return true;
    }
 
    /**

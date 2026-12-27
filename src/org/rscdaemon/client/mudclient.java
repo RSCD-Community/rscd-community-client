@@ -164,6 +164,29 @@ public final class mudclient extends GameWindowMiddleMan implements SingleInstan
    String currentPass;
    int currentWorld;
    /*
+    * The world a script hop left, kept until the hop's login succeeds.
+    *
+    * A hop points AutoLogin at the new world, so a login that fails there --
+    * the old world not yet letting go of the character, or a world the list
+    * still carries after it went down -- is retried there rather than
+    * somewhere else. Retried, but not forever: after HOP_TRIES failures the
+    * world is taken to be gone and AutoLogin goes back to this one, so a dead
+    * world costs a bot a few seconds instead of the rest of its run.
+    */
+   int hopFrom;
+   private static final int HOP_TRIES = 3;
+   /*
+    * A hop a script asked for, waiting for the game tick to carry it out.
+    *
+    * Scripts run on their own thread, and a hop is a login: it closes the
+    * connection and opens another. Done from the script thread, the game tick
+    * kept pinging and reading through streamClass while login() had it null
+    * or half-built, and the first ping to land in that window killed the game
+    * thread outright -- a frozen client, mid-sweep. On the tick, nothing else
+    * is touching the connection while it is replaced.
+    */
+   volatile int pendingHop;
+   /*
     * The world the login screen uses, now that it has no field to type one in.
     * Only 1 and 2 exist -- GameWindowMiddleMan.login() rejects anything else --
     * and 2 has never been up, so there was nothing to choose between.
@@ -2371,6 +2394,11 @@ public final class mudclient extends GameWindowMiddleMan implements SingleInstan
          } else {
             this.autoLoginTries++;
             this.autoLoginTicks = Math.min(AUTO_LOGIN_WAIT * this.autoLoginTries, AUTO_LOGIN_WAIT_MAX);
+            if (this.hopFrom > 0 && this.autoLoginTries > HOP_TRIES) {
+               System.out.println("World " + this.currentWorld + " would not take the login - going back to world " + this.hopFrom + ".");
+               this.currentWorld = this.hopFrom;
+               this.hopFrom = 0;
+            }
             /* Onto the login panel first, so the status line has somewhere to
                print: loginScreenPrint() is a no-op on the welcome screen and
                every failure would be silent. */
@@ -4792,7 +4820,9 @@ public final class mudclient extends GameWindowMiddleMan implements SingleInstan
                   this.updateLoginScreen();
                }
 
-               if (this.loggedIn == 1) {
+               if (this.loggedIn == 1 && this.pendingHop > 0) {
+                  this.hopNow();
+               } else if (this.loggedIn == 1) {
                   super.lastActionTimeout++;
                   this.pumpScriptResume();
                   this.processGame();
@@ -5275,15 +5305,14 @@ public final class mudclient extends GameWindowMiddleMan implements SingleInstan
          /* 453/465 were the vanilla 512-wide view's right margin for this icon
             (59px) and its centred text (47px); kept as offsets from
             windowWidth so the indicator stays pinned to the corner instead of
-            drifting into the middle of a widened viewport. */
-         if (Config.SERVER_WORLD == 2) {
-            this.gameGraphics.drawPicture(this.windowWidth - 59, this.windowHeight - 56, 2013);
-            this.gameGraphics.drawText("Wilderness", this.windowWidth - 47, this.windowHeight - 20, 1, 16776960);
-            this.gameGraphics.drawText("Level: 123", this.windowWidth - 47, this.windowHeight - 7, 1, 16776960);
-            if (this.wildernessType == 0) {
-               this.wildernessType = 2;
-            }
-         } else if (!this.notInWilderness) {
+            drifting into the middle of a widened viewport.
+
+            No world is special here. The decompiled client drew "Level: 123"
+            everywhere on world 2 and offered Attack instead of Duel there,
+            left from a server whose second world was PvP. Ours has no such
+            rule: the wilderness is where the coordinates say it is, on every
+            world, and a client that claims otherwise only misleads. */
+         if (!this.notInWilderness) {
             int j6 = 2203 - (this.sectionY + this.wildY + this.areaY);
             if (this.sectionX + this.wildX + this.areaX >= 2640) {
                j6 = -50;
@@ -6079,25 +6108,12 @@ public final class mudclient extends GameWindowMiddleMan implements SingleInstan
                         this.menuActionY[this.menuLength] = this.playerArray[i2].currentY;
                         this.menuActionType[this.menuLength] = this.playerArray[i2].serverIndex;
                         this.menuLength++;
-                     } else if (Config.SERVER_WORLD != 2) {
+                     } else {
                         this.menuText1[this.menuLength] = "Duel with";
                         this.menuText2[this.menuLength] = "@whi@" + this.playerArray[i2].name + s;
                         this.menuActionX[this.menuLength] = this.playerArray[i2].currentX;
                         this.menuActionY[this.menuLength] = this.playerArray[i2].currentY;
                         this.menuID[this.menuLength] = 2806;
-                        this.menuActionType[this.menuLength] = this.playerArray[i2].serverIndex;
-                        this.menuLength++;
-                     } else {
-                        this.menuText1[this.menuLength] = "Attack";
-                        this.menuText2[this.menuLength] = "@whi@" + this.playerArray[i2].name + s;
-                        if (k3 >= 0 && k3 < 5) {
-                           this.menuID[this.menuLength] = 805;
-                        } else {
-                           this.menuID[this.menuLength] = 2805;
-                        }
-
-                        this.menuActionX[this.menuLength] = this.playerArray[i2].currentX;
-                        this.menuActionY[this.menuLength] = this.playerArray[i2].currentY;
                         this.menuActionType[this.menuLength] = this.playerArray[i2].serverIndex;
                         this.menuLength++;
                      }
@@ -6454,6 +6470,12 @@ public final class mudclient extends GameWindowMiddleMan implements SingleInstan
    protected final void startGame() {
       if (Config.DEFAULT_TARGET.length() == 0) {
          this.chooseWorldBeforeBoot();
+      }
+
+      /* In the background, so a registry that is slow or down costs the boot
+         nothing. A player who chose on the Worlds screen already has it. */
+      if (this.worldList.getState() == WorldList.IDLE) {
+         this.worldList.refresh();
       }
 
       this.loadGameData();
@@ -8183,6 +8205,29 @@ public final class mudclient extends GameWindowMiddleMan implements SingleInstan
       }
    }
 
+   /*
+    * Carries out a script's hop on the game tick -- see pendingHop. A world
+    * that refuses the login (most often the old one still holding the
+    * character, which the shared login server does for up to a minute) leaves
+    * login() with no connection, so the client steps back to the logged-out
+    * state rather than ticking a game it has no socket for. AutoLogin then
+    * retries the new world and, after HOP_TRIES, falls back to hopFrom.
+    */
+   private final void hopNow() {
+      int world = this.pendingHop;
+      this.pendingHop = 0;
+      this.login(this.username, this.password, world, false);
+      /* resetVars() clears hopFrom on a successful login, so one still set
+         means the login did not take -- including "login server offline",
+         which answers without closing the connection. */
+      if (super.streamClass == null || this.hopFrom > 0) {
+         if (super.streamClass != null) {
+            super.streamClass.closeStream();
+         }
+         this.loggedIn = 0;
+      }
+   }
+
    private final void processGame() {
       if (this.systemUpdate > 1) {
          this.systemUpdate--;
@@ -9196,6 +9241,7 @@ public final class mudclient extends GameWindowMiddleMan implements SingleInstan
          short wait again rather than the backed-off one. */
       this.autoLoginTicks = AUTO_LOGIN_WAIT;
       this.autoLoginTries = 0;
+      this.hopFrom = 0;
       /* A bot's script must outlive the outage that just ended -- see
          pumpScriptResume(), which acts on this from the game tick. */
       this.scripts().loginHappened();
@@ -12173,6 +12219,33 @@ public final class mudclient extends GameWindowMiddleMan implements SingleInstan
          /* Raising a window is a request the window manager may refuse, and a
             no-op in a browser tab. Never worth failing a join over. */
       }
+   }
+
+   /* How long a listing is trusted before serverWorlds() asks again. Worlds are
+      added or taken down for maintenance; a bot that runs for days should see
+      both without a restart. */
+   private static final long WORLDS_STALE_MS = 10L * 60L * 1000L;
+
+   /*
+    * The worlds the loaded server runs, ascending -- the server, not the
+    * registry's whole list, so a hop never lands on someone else's.
+    *
+    * Until the list has answered, or when the server is not in it (a private
+    * address typed into the direct box, a local test server), the only world
+    * known to exist is the one we are on, so that is the answer. A caller
+    * looping over this to visit every world then does one lap of one world
+    * rather than hopping somewhere that may not be there.
+    */
+   final int[] serverWorlds() {
+      long age = System.currentTimeMillis() - this.worldList.getReadyAt();
+      if (this.worldList.getState() != WorldList.LOADING && age > WORLDS_STALE_MS) {
+         this.worldList.refresh();
+      }
+
+      String host = this.serverHost != null ? this.serverHost : Config.SERVER_IP;
+      int base = this.worldBasePort > 0 ? this.worldBasePort : Config.SERVER_PORT - (Math.max(this.theworld, 1) - 1);
+      int[] worlds = this.worldList.worldsOf(host, base);
+      return worlds.length > 0 ? worlds : new int[] { Math.max(this.theworld, 1) };
    }
 
    final void joinWorld(WorldList.Row row) {

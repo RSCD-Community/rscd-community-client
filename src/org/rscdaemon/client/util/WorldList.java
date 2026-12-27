@@ -46,6 +46,9 @@ public final class WorldList {
    private volatile int state = IDLE;
    private volatile String message = "";
    private volatile List<Row> rows = new ArrayList<Row>();
+   /* When the rows last arrived, so a caller can tell a listing an hour old
+      from one a minute old. Zero until the first fetch succeeds. */
+   private volatile long readyAt;
    private Thread fetching;
 
    /*
@@ -113,6 +116,41 @@ public final class WorldList {
       return this.rows;
    }
 
+   public long getReadyAt() {
+      return this.readyAt;
+   }
+
+   /*
+    * The world numbers one server runs, ascending, as the registry lists them.
+    *
+    * A server is its host plus the port of its world 1 -- the same pair the
+    * client keeps as serverHost/worldBasePort -- so two servers sharing a host
+    * on different port ranges stay apart. Empty when the list has not arrived,
+    * failed, or does not carry the server at all; the caller decides what
+    * "not known" means, because that is a different answer from "one".
+    */
+   public int[] worldsOf(String host, int basePort) {
+      if (host == null) {
+         return new int[0];
+      }
+
+      List<Integer> found = new ArrayList<Integer>();
+      for (Row row : this.rows) {
+         if (row.host.equalsIgnoreCase(host.trim()) && row.port - (row.world - 1) == basePort
+               && !found.contains(Integer.valueOf(row.world))) {
+            found.add(Integer.valueOf(row.world));
+         }
+      }
+
+      Collections.sort(found);
+      int[] out = new int[found.size()];
+      for (int i = 0; i < out.length; i++) {
+         out[i] = found.get(i).intValue();
+      }
+
+      return out;
+   }
+
    /*
     * Rows matching a search, favorites first. Filtering happens here rather
     * than at the registry so that searching still works while the list is
@@ -158,6 +196,7 @@ public final class WorldList {
             this.message = "The world list could not be read.";
          } else {
             this.rows = parsed;
+            this.readyAt = System.currentTimeMillis();
             this.state = READY;
             this.message = parsed.isEmpty() ? "No servers are listed right now." : "";
          }
