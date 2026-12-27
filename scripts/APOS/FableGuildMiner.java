@@ -122,9 +122,28 @@ public final class FableGuildMiner extends MerchantScript
 
 	private static final int COAL = 155;
 
-	/* Coal plus the uncut gems a swing occasionally turns up
-	   (diamond 157, ruby 158, emerald 159, sapphire 160). */
-	private static final int[] ORES_TO_BANK = { COAL, 157, 158, 159, 160 };
+	/* The guild's one adamantite rock and four mithril rocks, and their ore.
+	   Both respawn far slower than coal (220 and 110 against 30), so they
+	   are taken when standing and never waited for: coal fills every gap. */
+	private static final int[] ADAMANTITE_ROCKS = { 109 };
+	private static final int[] MITHRIL_ROCKS = { 107 };
+	private static final int ADAMANTITE = 154;
+	private static final int MITHRIL = 153;
+	private static final int ADAMANTITE_LEVEL = 70;
+	private static final int MITHRIL_LEVEL = 55;
+
+	/* Coal certificates carried before the better ore starts being taken.
+	   Below this coal is the only thing worth a swing; past it the coal
+	   stock is deep enough that a little mithril and adamantite is worth
+	   more than the handful of coal it costs. Both are collected, not sold:
+	   they bank loose and stay out of goods(), so the counter never offers
+	   them. Adamantite ore has no certificate yet, and a stockpile waiting
+	   for one is worth more than a few loose sales now. */
+	private static final int RICH_ORE_AFTER = 100000;
+
+	/* Coal plus the better ore, plus the uncut gems a swing occasionally
+	   turns up (diamond 157, ruby 158, emerald 159, sapphire 160). */
+	private static final int[] ORES_TO_BANK = { COAL, ADAMANTITE, MITHRIL, 157, 158, 159, 160 };
 
 	/* Rune down to bronze, and the mining level each one demands. */
 	private static final int[] PICKAXES     = { 1262, 1261, 1260, 1259, 1258, 156 };
@@ -415,7 +434,7 @@ public final class FableGuildMiner extends MerchantScript
 
 	/* ------------------------------------------------------- the guild -- */
 
-	/** Underground: swing at coal until the pack is full, then climb out. */
+	/** Underground: swing at coal (or better ore, see richRock) until the pack is full, then climb out. */
 	private int guildStep()
 	{
 		if ( getInventoryCount() == 30 || getInventoryIndex( PICKAXES ) < 0 )
@@ -424,7 +443,12 @@ public final class FableGuildMiner extends MerchantScript
 			return random( 2000, 3000 );
 		}
 
-		int[] rock = getObjectById( COAL_ROCKS );
+		int[] rock = richRock();
+
+		if ( rock[0] == -1 )
+		{
+			rock = getObjectById( COAL_ROCKS );
+		}
 
 		if ( rock[0] != -1 )
 		{
@@ -435,6 +459,45 @@ public final class FableGuildMiner extends MerchantScript
 		/* Seven of the guild's coal rocks ring the ladder, so an empty screen
 		   here means respawns rather than a walk being needed. */
 		return random( 1000, 2000 );
+	}
+
+	/**
+	 * A standing adamantite or mithril rock once the coal stock is past
+	 * RICH_ORE_AFTER, or {-1} when there is none. Depleted rocks change id,
+	 * so a rock found here is one that can be mined right now.
+	 */
+	private int[] richRock()
+	{
+		int[] none = { -1 };
+
+		if ( getInventoryCount( GOODS ) < RICH_ORE_AFTER )
+		{
+			return none;
+		}
+
+		int level = getLevel( MINING );
+
+		if ( level >= ADAMANTITE_LEVEL )
+		{
+			int[] rock = getObjectById( ADAMANTITE_ROCKS );
+
+			if ( rock[0] != -1 )
+			{
+				return rock;
+			}
+		}
+
+		if ( level >= MITHRIL_LEVEL )
+		{
+			int[] rock = getObjectById( MITHRIL_ROCKS );
+
+			if ( rock[0] != -1 )
+			{
+				return rock;
+			}
+		}
+
+		return none;
 	}
 
 	/**
@@ -532,6 +595,11 @@ public final class FableGuildMiner extends MerchantScript
 				deposit( ORES_TO_BANK[i], count );
 				return random( 1000, 1500 );
 			}
+		}
+
+		if ( depositTakings() )
+		{
+			return random( 1000, 1500 );
 		}
 
 		/* Certificates belong in the pack, not in here -- stock() counts what
@@ -645,8 +713,30 @@ public final class FableGuildMiner extends MerchantScript
 		return openBank();
 	}
 
-	/** Coins, so a sale's takings are not banked out from under the desk. */
+	/** Coins. */
 	private static final int COINS = 10;
+
+	/**
+	 * Bank whatever the desk has taken. True if it did.
+	 *
+	 * A sale needs the buyer's coins, never the desk's own, so nothing here
+	 * has a use for cash in the pack -- and the pack is where a death, a
+	 * disconnect mid-trade or a mistyped hand trade can lose it. Every visit
+	 * to any counter empties it.
+	 */
+	private boolean depositTakings()
+	{
+		int coins = getInventoryCount( COINS );
+
+		if ( coins < 1 )
+		{
+			return false;
+		}
+
+		note( "Banking " + coins + "gp of takings." );
+		deposit( COINS, coins );
+		return true;
+	}
 
 	/**
 	 * Whether the pack is supposed to be carrying this at all.
@@ -665,7 +755,7 @@ public final class FableGuildMiner extends MerchantScript
 	 */
 	private boolean keepInPack( int id )
 	{
-		if ( id == SLEEPING_BAG || id == GOODS || id == COINS || id == COAL )
+		if ( id == SLEEPING_BAG || id == GOODS || id == COAL )
 		{
 			return true;
 		}

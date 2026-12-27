@@ -145,45 +145,79 @@ public final class FableMiner extends MerchantScript
 	/** Giles takes twenty-five ore at a time, and gives five certificates. */
 	private static final int PER_EXCHANGE = 25;
 
-	/**
-	 * How far off a known route still counts as being on it. Wide enough to
-	 * cover the gap between waypoints, narrow enough that a death spawn or a
-	 * hand-placed bot somewhere unrelated still reads as genuinely lost.
-	 */
-	private static final int ROUTE_SLACK = 8;
-
 	/*
-	 * Varrock East bank to the south-east mine, bank end first. Waypoints
-	 * sampled off a BFS of the server's own collision grid, edge bits
-	 * included, so every hop is genuinely walkable: the bank's only doorway
-	 * is on its north side, so the route runs the y=509-510 corridor along
-	 * the bank's north face before turning south-west, and crosses the
-	 * mine's north fence through the gap west of x=79.
+	 * The walks. Each is a table of rectangles, and each rectangle names the
+	 * tile to click heading out and the tile to click heading back (see
+	 * Zone). Nothing remembers a place in a walk: the rectangle the character
+	 * is standing in is the whole of what it knows, so a relogin, a death or
+	 * being put down by hand anywhere these cover carries straight on.
+	 *
+	 * Built and proved by tools/zones.py against the server's collision grid.
+	 * The first row of each is a bank floor, wall to wall.
+	 *
+	 * Varrock East bank to the south-east mine. The bank's only doorway is on
+	 * its north side, so the walk leaves north before turning south-west, and
+	 * crosses the mine's north fence through the gap west of x=79.
 	 */
-	private static final int[][] PATH = {
-		{ 101, 512 }, { 102, 509 }, {  97, 508 }, {  91, 508 }, {  85, 508 },
-		{  83, 512 }, {  83, 517 }, {  82, 521 }, {  81, 525 }, {  78, 527 },
-		{  77, 531 }, {  77, 536 }, {  76, 542 }, {  74, 546 }
+	private static final Zone[] MINE = {
+		Zone.zone( "Varrock east bank", 98, 510, 106, 515,   95, 511,   101, 512 ),
+		Zone.zone( "mine 1", 89, 503, 108, 518,   95, 511,   101, 512 ),
+		Zone.zone( "mine 2", 79, 504, 101, 519,   85, 511,   95, 511 ),
+		Zone.zone( "mine 3", 70, 505, 91, 527,   76, 521,   85, 511 ),
+		Zone.zone( "mine 4", 68, 515, 82, 537,   74, 531,   76, 521 ),
+		Zone.zone( "mine 5", 68, 525, 80, 547,   74, 541,   74, 531 ),
+		Zone.zone( "mine 6", 67, 535, 80, 552,   74, 546,   74, 541 ),
 	};
 
 	/*
-	 * Varrock East bank to Draynor bank, sampled the same way: out of
-	 * Varrock's west gate, down the road past the south gate, then the long
-	 * run south to Draynor market. Giles stands at (229,631), two tiles off
-	 * the second-to-last waypoint.
+	 * Varrock East bank to Draynor bank: out of Varrock's west gate, down the
+	 * road past the south gate, then the long run south to Draynor market.
+	 * Pinned to that road rather than left to find the shortest line, because
+	 * the road is known to be clear of anything that attacks a low level.
 	 */
-	private static final int[][] ROAD = {
-		{ 101, 512 }, { 104, 509 }, { 110, 509 }, { 116, 509 }, { 122, 509 },
-		{ 128, 509 }, { 134, 509 }, { 140, 509 }, { 146, 509 }, { 152, 509 },
-		{ 157, 510 }, { 163, 510 }, { 168, 511 }, { 173, 512 }, { 179, 512 },
-		{ 185, 512 }, { 191, 512 }, { 197, 512 }, { 203, 512 }, { 209, 512 },
-		{ 215, 512 }, { 215, 518 }, { 215, 524 }, { 215, 530 }, { 217, 534 },
-		{ 223, 534 }, { 229, 534 }, { 232, 537 }, { 232, 543 }, { 232, 549 },
-		{ 232, 555 }, { 232, 561 }, { 232, 567 }, { 231, 572 }, { 230, 577 },
-		{ 229, 582 }, { 229, 588 }, { 229, 594 }, { 229, 600 }, { 229, 606 },
-		{ 229, 612 }, { 229, 618 }, { 229, 624 }, { 229, 630 }, { 225, 632 },
-		{ 220, 633 }, { 220, 636 }
+	private static final Zone[] ROAD = {
+		Zone.zone( "road 1", 95, 503, 116, 518,   110, 512,   101, 512 ),
+		Zone.zone( "road 2", 104, 504, 126, 518,   120, 512,   110, 512 ),
+		Zone.zone( "road 3", 114, 506, 136, 518,   130, 512,   120, 512 ),
+		Zone.zone( "road 4", 124, 503, 146, 518,   140, 509,   130, 512 ),
+		Zone.zone( "road 5", 134, 503, 156, 516,   150, 510,   140, 509 ),
+		Zone.zone( "road 6", 144, 503, 166, 517,   160, 510,   150, 510 ),
+		Zone.zone( "road 7", 154, 504, 176, 517,   170, 510,   160, 510 ),
+		Zone.zone( "road 8", 164, 504, 186, 518,   180, 512,   170, 510 ),
+		Zone.zone( "road 9", 174, 506, 196, 518,   190, 512,   180, 512 ),
+		Zone.zone( "road 10", 184, 506, 206, 518,   200, 512,   190, 512 ),
+		Zone.zone( "road 11", 194, 506, 216, 518,   210, 512,   200, 512 ),
+		Zone.zone( "road 12", 204, 506, 221, 523,   215, 517,   210, 512 ),
+		Zone.zone( "road 13", 209, 511, 221, 533,   215, 527,   215, 517 ),
+		Zone.zone( "road 14", 209, 521, 228, 540,   222, 534,   215, 527 ),
+		Zone.zone( "road 15", 216, 528, 238, 540,   232, 534,   222, 534 ),
+		Zone.zone( "road 16", 226, 528, 238, 550,   232, 544,   232, 534 ),
+		Zone.zone( "road 17", 226, 538, 238, 560,   232, 554,   232, 544 ),
+		Zone.zone( "road 18", 226, 548, 238, 570,   232, 564,   232, 554 ),
+		Zone.zone( "road 19", 226, 558, 240, 580,   234, 574,   232, 564 ),
+		Zone.zone( "road 20", 223, 568, 240, 590,   229, 584,   234, 574 ),
+		Zone.zone( "road 21", 223, 578, 235, 600,   229, 594,   229, 584 ),
+		Zone.zone( "road 22", 223, 588, 235, 610,   229, 604,   229, 594 ),
+		Zone.zone( "road 23", 223, 598, 235, 620,   229, 614,   229, 604 ),
+		Zone.zone( "road 24", 223, 608, 235, 630,   229, 624,   229, 614 ),
+		Zone.zone( "road 25", 219, 618, 235, 638,   225, 632,   229, 624 ),
+		Zone.zone( "road 26", 214, 626, 231, 642,   220, 636,   225, 632 ),
 	};
+
+	/*
+	 * North-east of Draynor, where a relogin once put it with nothing in this
+	 * script to explain how it got there. Walked backwards, onto the road at
+	 * 229,600; the road does the rest.
+	 */
+	private static final Zone[] STRAY = {
+		Zone.zone( "stray 1", 224, 595, 244, 615,   239, 610,   229, 600 ),
+		Zone.zone( "stray 2", 234, 605, 250, 620,   245, 615,   239, 610 )
+	};
+
+	/** The two bank floors. A banker is only spoken to from one of these. */
+	private static final Zone VARROCK_FLOOR = MINE[0];
+	private static final Zone DRAYNOR_FLOOR =
+		Zone.zone( "Draynor bank", 216, 634, 223, 638,   220, 636,   220, 636 );
 
 	private static final int GILES     = 225;
 	private static final int GILES_X   = 229;
@@ -316,28 +350,18 @@ public final class FableMiner extends MerchantScript
 				return certStep();
 			}
 
-			/*
-			 * Standing on a road it knows is not being lost. Everything else
-			 * here reasons from flags, and a flag is exactly what a script
-			 * does not keep: a relogin restarts the script from scratch, and
-			 * the Draynor road is forty-seven waypoints of which almost none
-			 * are inside the radius above or inside Draynor. So a disconnect
-			 * anywhere along that stretch used to strand the bot for good --
-			 * it would sit and count "lost" every six seconds, on a tile that
-			 * was in its own route table the whole time, and every further
-			 * relogin stranded it again.
-			 *
-			 * Asking the route where it is instead of asking a field survives
-			 * restarts, deaths and being dropped in by hand. Walking home
-			 * rather than onward is deliberate: it is the one direction that
-			 * is right whichever leg it was on, since the bank end re-decides
-			 * whether there is enough ore to be worth another trip.
-			 */
-			if ( distanceToRoute( ROAD ) <= ROUTE_SLACK )
+			/* Standing on a road it knows is not being lost. Walking home
+			   rather than onward is deliberate: it is the one direction that
+			   is right whichever leg it was on, since the bank end re-decides
+			   whether there is enough ore to be worth another trip. */
+			if ( Zone.covers( ROAD, this ) )
 			{
-				note( "Off the flags at " + getX() + "," + getY()
-					+ " but on the Draynor road - walking home." );
 				return walkRoad( false );
+			}
+
+			if ( Zone.covers( STRAY, this ) )
+			{
+				return walk( STRAY, false );
 			}
 
 			note( "Lost at " + getX() + "," + getY() + " - not walking blind." );
@@ -357,23 +381,25 @@ public final class FableMiner extends MerchantScript
 			return leaveMenu();
 		}
 
+		/*
+		 * On the bank's floor first, a banker second. Bankers can be seen
+		 * from sixteen tiles off and the nearest one is very often nearest
+		 * through a wall: a character that talks to it from the street asks
+		 * an npc it cannot walk to, the server declines the step, and nothing
+		 * moves or complains. So the only place a banker is spoken to from is
+		 * inside the walls with it.
+		 */
+		Zone floor = inDraynor() ? DRAYNOR_FLOOR : VARROCK_FLOOR;
+
+		if ( ! floor.holds( getX(), getY() ) )
+		{
+			walkTo( floor.backX, floor.backY );
+			return random( 1000, 1500 );
+		}
+
 		int[] banker = getNpcByIdNotTalk( BANKERS );
 
-		/*
-		 * A banker has to be within reach before there is any point talking
-		 * to it. The sighting radius is about sixteen tiles and the Falador
-		 * and Varrock bankers both roam a box behind their counter, so a bot
-		 * loitering anywhere in the surrounding streets can see one, call
-		 * itself "at the bank", and spend every tick asking an npc it cannot
-		 * walk to -- the counter tile is behind a wall, the server declines
-		 * the step, and nothing moves or logs a complaint. That is how the
-		 * coal bot came to print "At the bank carrying 27 coal" eight times
-		 * from fourteen tiles away before falling through into the lost
-		 * branch. Four tiles, and otherwise walk to the bank door like any
-		 * other tick. CatherbyLobster had this right first; the miners did
-		 * not.
-		 */
-		if ( banker[0] != -1 && distanceTo( banker[1], banker[2] ) <= 4 )
+		if ( banker[0] != -1 )
 		{
 			note( "At the bank carrying "
 				+ oresCarried() + " ore, mining " + getLevel( MINING ) + "." );
@@ -381,16 +407,7 @@ public final class FableMiner extends MerchantScript
 			return random( 3000, 4000 );
 		}
 
-		if ( inDraynor() )
-		{
-			walkTo( 220 + random( 0, 1 ), 636 );
-		}
-		else
-		{
-			walkTo( 101 + random( 0, 1 ), 512 + random( 0, 1 ) );
-		}
-
-		return random( 1000, 1500 );
+		return random( 1000, 1500 );   // every banker is busy; wait for one
 	}
 
 	/**
@@ -416,6 +433,11 @@ public final class FableMiner extends MerchantScript
 				deposit( ORES_TO_BANK[i], count );
 				return random( 1000, 1500 );
 			}
+		}
+
+		if ( depositTakings() )
+		{
+			return random( 1000, 1500 );
 		}
 
 		/* Certificates belong in the pack, not in here -- stock() counts what
@@ -530,8 +552,30 @@ public final class FableMiner extends MerchantScript
 		return openBank();
 	}
 
-	/** Coins, so a sale's takings are not banked out from under the desk. */
+	/** Coins. */
 	private static final int COINS = 10;
+
+	/**
+	 * Bank whatever the desk has taken. True if it did.
+	 *
+	 * A sale needs the buyer's coins, never the desk's own, so nothing here
+	 * has a use for cash in the pack -- and the pack is where a death, a
+	 * disconnect mid-trade or a mistyped hand trade can lose it. Every visit
+	 * to any counter empties it.
+	 */
+	private boolean depositTakings()
+	{
+		int coins = getInventoryCount( COINS );
+
+		if ( coins < 1 )
+		{
+			return false;
+		}
+
+		note( "Banking " + coins + "gp of takings." );
+		deposit( COINS, coins );
+		return true;
+	}
 
 	/**
 	 * Whether the pack is supposed to be carrying this at all.
@@ -550,7 +594,7 @@ public final class FableMiner extends MerchantScript
 	 */
 	private boolean keepInPack( int id )
 	{
-		if ( id == SLEEPING_BAG || id == GOODS || id == COINS || id == IRON_ORE )
+		if ( id == SLEEPING_BAG || id == GOODS || id == IRON_ORE )
 		{
 			return true;
 		}
@@ -779,7 +823,7 @@ public final class FableMiner extends MerchantScript
 
 	private boolean insideBank()
 	{
-		return ( getX() >= 96 && getX() <= 107 && getY() >= 508 && getY() <= 516 );
+		return VARROCK_FLOOR.holds( getX(), getY() );
 	}
 
 	private boolean inDraynor()
@@ -789,79 +833,25 @@ public final class FableMiner extends MerchantScript
 
 	private int walkPath( boolean towardMine )
 	{
-		return walkWaypoints( PATH, towardMine );
+		return walk( MINE, towardMine );
 	}
 
 	private int walkRoad( boolean towardDraynor )
 	{
-		return walkWaypoints( ROAD, towardDraynor );
+		return walk( ROAD, towardDraynor );
 	}
 
-	/**
-	 * Walk a sampled route one waypoint at a time.
-	 *
-	 * Exact tiles only: every waypoint came out of the collision grid, but
-	 * the tile one step off it may be a fence bit or a rock. Rejoining the
-	 * nearest waypoint first is what makes a route survive being knocked off
-	 * it -- but "nearest" is measured along the route, so a route that
-	 * doubles back on itself needs its waypoints spaced wider than the gap
-	 * between its two passes.
-	 */
-	/**
-	 * Tiles to the nearest waypoint of a route. Slack of a few tiles is the
-	 * point: waypoints sit six apart, so a bot walking the line between two
-	 * of them is legitimately three tiles off the nearest one and is not lost
-	 * in any sense worth stopping for.
-	 */
-	private int distanceToRoute( int[][] route )
+	/** One pass of a walk: click the target of the rectangle it stands in. */
+	private int walk( Zone[] table, boolean out )
 	{
-		int best = Integer.MAX_VALUE;
-
-		for ( int i = 0; i < route.length; i++ )
+		if ( ! Zone.walk( this, table, out ) )
 		{
-			int dist = distanceTo( route[i][0], route[i][1] );
-
-			if ( dist < best )
-			{
-				best = dist;
-			}
+			Zone here = Zone.at( table, getX(), getY(), out );
+			note( ( here == null ? "Lost at " : "Walled in at " ) + getX() + "," + getY()
+				+ ( here == null ? "" : " in " + here ) + " - not walking blind." );
+			return random( 5000, 8000 );
 		}
 
-		return best;
-	}
-
-	private int walkWaypoints( int[][] route, boolean forward )
-	{
-		int nearest = 0;
-		int nearestDist = Integer.MAX_VALUE;
-
-		for ( int i = 0; i < route.length; i++ )
-		{
-			int dist = distanceTo( route[i][0], route[i][1] );
-
-			if ( dist < nearestDist )
-			{
-				nearestDist = dist;
-				nearest = i;
-			}
-		}
-
-		int next;
-
-		if ( nearestDist > 4 )
-		{
-			next = nearest;
-		}
-		else if ( forward )
-		{
-			next = Math.min( nearest + 1, route.length - 1 );
-		}
-		else
-		{
-			next = Math.max( nearest - 1, 0 );
-		}
-
-		walkTo( route[next][0], route[next][1] );
 		return random( 1000, 1500 );
 	}
 
