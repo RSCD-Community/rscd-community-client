@@ -37,6 +37,15 @@ import java.util.Locale;
  * gets the same answer plus the best defence and magic prayers the account
  * owns, and whatever they drop goes to the bank on the next trip.
  *
+ * On a server with more than one world, each site is a sweep rather than a
+ * stop. Every world runs its own copy of all three rocks on its own timer,
+ * so once the rock in front of it is spent the run hops to the next world
+ * and takes that one's too - every world, before it heads for the other
+ * site. A world whose rock is already gone when it gets there is passed
+ * over, not waited on: waiting a quarter hour on one world while the others
+ * sit full is the opposite of the point. With one world there is nothing to
+ * sweep and the run is exactly the alternation above.
+ *
  * Nothing here has a config window. State is read from position, inventory
  * and the world, so a relogin or a death mid-trip is picked up wherever the
  * run finds itself.
@@ -45,6 +54,7 @@ public final class RunitePkMiner extends Script
 {
 	/* ------------------------------------------------------------- skills */
 
+	private static final int DEFENCE = 1;
 	private static final int HITS   = 3;
 	private static final int PRAYER = 5;
 	private static final int MAGIC  = 6;
@@ -71,6 +81,9 @@ public final class RunitePkMiner extends Script
 	private static final int AIR    = 33;
 	private static final int BLOOD  = 619;
 	private static final int FIRE   = 31;
+	private static final int DEATH  = 38;
+	private static final int CHAOS  = 41;
+	private static final int MIND   = 35;
 	private static final int LOBSTER = 373;
 
 	private static final int RUNITE_ORE = 409;
@@ -117,26 +130,70 @@ public final class RunitePkMiner extends Script
 
 	/*
 	 * Claws of Guthix is four air, two blood and one fire a cast
-	 * (SpellDef 33), so these three numbers are a hundred casts exactly and
-	 * run out together. Keeping them in that ratio is the whole point: a
-	 * stock that empties one rune first leaves the other two as dead weight
-	 * in a wilderness inventory.
+	 * (SpellDef 33), so two hundred blood is a hundred casts. Air and fire
+	 * are shared with the monster spells below and sized there; the ratio
+	 * is the point - a stock that empties one rune first leaves the others
+	 * as dead weight in a wilderness inventory.
 	 */
-	private static final int AIR_STOCK   = 400;
 	private static final int BLOOD_STOCK = 200;
-	private static final int FIRE_STOCK  = 100;
+
+	/*
+	 * Monsters get the fire spells, not the claws.
+	 *
+	 * Claws of Guthix is the answer to a player and nothing else: two blood
+	 * a cast is the dearest rune in the kit, and a night of spiders and
+	 * skeletons put about 2,700 of them into things that could never have
+	 * killed the run. A monster gets the best fire spell the pack can pay
+	 * for, in the order the extra rune is worth having: Fire Blast on a
+	 * death rune, then Fire Bolt on a chaos, then Fire Strike on a mind.
+	 * Claws stays as the last resort for a monster too, because a weak cast
+	 * beats no cast.
+	 *
+	 * Only one of the three is carried at a time - whichever is best and
+	 * still banked - because each stack is a slot the ore wants. A hundred
+	 * of it is a hundred monster casts, and the air and fire below are sized
+	 * for both budgets at once: a hundred Claws (400 air, 100 fire) plus a
+	 * hundred Fire Blasts (400 air, 500 fire). The cheaper spells use less
+	 * of both, so the stacks never run short before the extra rune does.
+	 */
+	private static final int[] NPC_SPELLS = { 32, 17, 6 };       // Fire blast, bolt, strike
+	private static final int[] NPC_RUNES  = { DEATH, CHAOS, MIND };
+	private static final int[] NPC_LEVELS = { 59, 35, 13 };
+	private static final int NPC_RUNE_STOCK = 100;
+
+	private static final int AIR_STOCK   = 800;
+	private static final int FIRE_STOCK  = 600;
 	/*
 	 * Fourteen, not ten, and the extra four are not for eating.
 	 *
 	 * Worn kit sits in the pack in this game, so full rune plus a cape, an
 	 * amulet, gauntlets, a pickaxe and a bag is ten slots before anything
-	 * useful goes in, and three rune stacks make thirteen. Fourteen
-	 * lobsters fills the pack to twenty-seven and leaves three slots for
-	 * ore and whatever is on the floor after a fight - and when those three
+	 * useful goes in, and four rune stacks make fourteen. Fourteen
+	 * lobsters fills the pack to twenty-eight and leaves two slots for
+	 * ore and whatever is on the floor after a fight - and when those two
 	 * are gone the food itself is the buffer, because a lobster can be
-	 * turned into an empty slot on demand. See makeRoom().
+	 * turned into an empty slot on demand. See makeRoom(). foodStock()
+	 * does this sum live, so it is the one to trust over this comment.
 	 */
 	private static final int FOOD_STOCK  = 14;
+
+	/*
+	 * Fewer lobsters when there are more worlds. A sweep takes two ore from
+	 * every world's wilderness pair, so three worlds can hand over six, and
+	 * three spare slots turned a full sweep home at four with two left in
+	 * the rock. The pack keeps two slots per world plus one for whatever is
+	 * on the floor after a fight, and the food gives way to make that room,
+	 * down to a floor that still covers a bad fight.
+	 */
+	private static final int FOOD_FLOOR = 8;
+
+	private int foodStock()
+	{
+		int worlds = Math.max( 1, getWorlds().length );
+		int keepFree = 2 * worlds + 1;
+		int fits = getInventoryCount( LOBSTER ) + getEmptySlots() - keepFree;
+		return Math.max( FOOD_FLOOR, Math.min( FOOD_STOCK, fits ) );
+	}
 
 	/*
 	 * The danger line, as a fraction of max hitpoints: at or below it the
@@ -253,6 +310,17 @@ public final class RunitePkMiner extends Script
 	 * on the route, and still close enough to see both rocks come back.
 	 */
 	private static final int WILD_WAIT_X = 250, WILD_WAIT_Y = 157;
+
+	/*
+	 * Further back down the route, for when the spiders will not leave the
+	 * wait tile alone. A hop is a logout, and the server holds a character
+	 * in the world while it is in combat or has moved in the last seven
+	 * seconds in the wilderness - so a spider that keeps coming back pins
+	 * the run to its world. Eight more tiles west is out of their reach.
+	 * The rocks are not reliably in view from here, which is why the run
+	 * only hops from it and walks back to the near tile to wait.
+	 */
+	private static final int WILD_FAR_X = 242, WILD_FAR_Y = 157;
 
 	/* Altars. The guild's is up the ladder at 375,438; the Edgeville end
 	   borrows the monastery's, which the outbound leg walks straight past. */
@@ -453,6 +521,35 @@ public final class RunitePkMiner extends Script
 	private static final int ROUTE_SLACK = 6;
 
 	/*
+	 * Every aggressive monster whose spawn box touches the wilderness walk
+	 * (NpcLoc, within three tiles of a waypoint): skeletons 388-422 and
+	 * bears 298-374 on the Edgeville end, hobgoblins 236-268, the giant at
+	 * 180-188 and the deadly red spiders on the rocks themselves.
+	 *
+	 * An aggressive npc only takes a player who is standing next to it and
+	 * inside its own box plus four (Npc.findVictim), so the whole defence is
+	 * never stepping beside one. A fight with any of these is rarely a
+	 * danger in itself - Paralyze monster goes up as one starts, while the
+	 * points last - but it pins the run for three rounds, spends runes, and
+	 * is exactly the window a player uses.
+	 */
+	private static final int[] DANGER = { 46, 61, 67, 99, 188 };
+	private static final int DEADLY_RED = 99;
+
+	/* How close a monster may be to the line being walked before the step
+	   goes round it. Two tiles of daylight beyond "next to". */
+	private static final int CLEAR = 3;
+
+	/* How far sideways a skirt may step. Inside ROUTE_SLACK, so a skirt is
+	   never mistaken for being lost. */
+	private static final int SKIRT_MAX = 5;
+
+	/* How long to wait on a monster that cannot be gone round before
+	   walking on regardless. Waiting in the wilderness is not free either:
+	   standing still is how a player finds you. */
+	private static final long BLOCKED_MS = 20000L;
+
+	/*
 	 * Past this far off the route, walking at a waypoint is not a correction
 	 * - it is a request the client throws away. Nothing on a normal trip is
 	 * ever this lost; a death is, which is what DEATH_PATH is for. This is
@@ -498,6 +595,46 @@ public final class RunitePkMiner extends Script
 	 */
 	private boolean banked = false;
 
+	/*
+	 * The world sweep, which has to outlive this object: a hop is a fresh
+	 * login, and a fresh login restarts the script from a new class loader,
+	 * so every field here - statics included - is gone on the far side of
+	 * it. A system property is the one thing the JVM keeps. One client is
+	 * one account, so one key does.
+	 *
+	 * "site|spent|tried": the site the sweep is for, the worlds whose rocks
+	 * are done, and the worlds a hop has been sent to. Tried is kept apart
+	 * from spent because a hop can fail - the client gives a world that
+	 * will not take the login a few tries and then comes back - and a world
+	 * the run never reached must not be hopped at again, but must not be
+	 * counted as mined either while the run is standing on it.
+	 */
+	private static final String SWEEP_KEY = "RunitePkMiner.sweep";
+
+	/*
+	 * Which half of the cycle is next, kept outside the instance for the
+	 * same reason the sweep is: a restart or a hop is a fresh copy of this
+	 * class, and wildTrip's default sent a restarted run that had just
+	 * banked six wilderness ore straight back north to wait on six empty
+	 * rocks while the guild rock sat up.
+	 */
+	private static final String NEXT_KEY = "RunitePkMiner.next";
+	private static final String SITE_GUILD = "guild";
+	private static final String SITE_WILD  = "wild";
+
+	/* How long a world is given to send its objects before an empty rock
+	   tile is believed. Straight after a hop nothing is drawn yet, and every
+	   rock reads as mined. */
+	private static final long SETTLE_MS = 4000L;
+
+	/* Quiet time before a hop. Dropping the connection is a logout, and the
+	   server holds a player in combat - or ten seconds after it - in the
+	   world for up to a minute with nobody driving. */
+	private static final long HOP_QUIET_MS = 12000L;
+
+	private int seenWorld = -1;          // the world settledAt is timing
+	private long settledAt = 0L;
+
 	private boolean rubbing   = false;
 	private boolean prayerRun = false;   // this stop is for the altar
 	private boolean clawsLocked = false; // the god-spell gate refused a cast
@@ -531,8 +668,18 @@ public final class RunitePkMiner extends Script
 	/* Combat bookkeeping. attackedAt is the "You are under attack!" stamp,
 	   which is the only unambiguous word that the fight is ours. */
 	private long attackedAt = 0L;
+	private int  stillX = -1, stillY = -1;
+	private long stillSince;
+	/* Set only by backing off, because 242,157 is also a route waypoint
+	   and the outbound walk must not mistake passing it for being sent. */
+	private boolean farVisit;
+	private int farWorld;
 	private int  fightKind  = 0;         // 0 none, 1 npc, 2 player
 	private int  fightPid   = -1;
+	private int  npcSpell   = -1;        // what autocast is repeating on a monster
+	private long blockedSince = 0L;      // waiting on a monster in the way
+	private long brokeOffAt   = 0L;      // last retreat asked for from a monster
+	private boolean brokeOffNoted;
 	private int  lootX = -1, lootY = -1;
 	private long lootUntil = 0L;
 
@@ -558,8 +705,14 @@ public final class RunitePkMiner extends Script
 	}
 
 	/**
-	 * Start as RunitePkMiner(nolevel) to freeze every level this run would
-	 * otherwise raise.
+	 * Levels stay frozen unless the run is started as RunitePkMiner(level).
+	 *
+	 * Frozen is the default because this script is run on builds: an
+	 * account mining runite in the wilderness with Claws is almost always
+	 * a pure, and one night of sleeping off the fatigue moved one from 80
+	 * magic to 81 without anyone asking for it. Raising a level should be
+	 * the thing that has to be asked for, not the thing that has to be
+	 * prevented. "nolevel" is still accepted and means the same as nothing.
 	 *
 	 * Fatigue is the game's own experience lock: at 100% the server still
 	 * hands over the ore and still lets Claws of Guthix land, it just
@@ -573,7 +726,9 @@ public final class RunitePkMiner extends Script
 	@Override
 	public void init( String params )
 	{
-		noLevel = params != null && params.toLowerCase().contains( "nolevel" );
+		String p = params == null ? "" : params.toLowerCase().replace( "nolevel", "" );
+		noLevel = ! p.contains( "level" );
+		wildTrip = "wild".equals( System.getProperty( NEXT_KEY ) );
 
 		System.out.println( "[RunitePkMiner] Guild rock, wilderness pair, Claws of Guthix for anything that objects." );
 		SetAutocast( true );
@@ -581,7 +736,11 @@ public final class RunitePkMiner extends Script
 
 		if ( noLevel )
 		{
-			System.out.println( "[RunitePkMiner] nolevel: staying at 100% fatigue, so no skill - mining included - gains exp. The bag stays in the bank." );
+			System.out.println( "[RunitePkMiner] Levels frozen: staying at 100% fatigue, so no skill - mining included - gains exp. The bag stays in the bank. Start as RunitePkMiner(level) to sleep and level instead." );
+		}
+		else
+		{
+			System.out.println( "[RunitePkMiner] level: sleeping off fatigue, so mining, magic, defence and hits all gain exp." );
 		}
 	}
 
@@ -900,7 +1059,16 @@ public final class RunitePkMiner extends Script
 		 * a fight - inCombat() is true for a few seconds after the last
 		 * blow. Hold still either way: walking off mid-linger is how a run
 		 * ends up dragging a half-dead hobgoblin up the corridor.
+		 *
+		 * Except straight after walking out of a monster fight: then the
+		 * linger is the monster that is about to start another one, and
+		 * the right thing is to keep walking.
 		 */
+		if ( System.currentTimeMillis() - brokeOffAt < 10000L && ! inCombat() )
+		{
+			return 0;
+		}
+
 		return random( 600, 900 );
 	}
 
@@ -910,6 +1078,57 @@ public final class RunitePkMiner extends Script
 	 * Claws at whoever is new - a player first, the way fight() orders
 	 * them - and nothing when the current target is still the right one.
 	 */
+	/*
+	 * Tell the client's autocast which spell to repeat. The script's own
+	 * casts go straight to the server and do not touch it, so without this
+	 * every shot after the opener is whatever was last clicked by hand - a
+	 * whole night of Wind Blast at the spiders, and Wind Blast at a player
+	 * this script meant to answer with Claws.
+	 *
+	 * Looked up by name rather than called, so the script still loads on a
+	 * client built before SetAutocastSpell existed. On one of those it says
+	 * so once and carries on with the hand-picked spell.
+	 */
+	private static java.lang.reflect.Method setAutocastSpell;
+	private static boolean autocastLookedUp;
+
+	private void autocastWith( int spell )
+	{
+		if ( spell < 0 )
+		{
+			return;
+		}
+
+		if ( ! autocastLookedUp )
+		{
+			autocastLookedUp = true;
+
+			try
+			{
+				setAutocastSpell = getClass().getMethod( "SetAutocastSpell", int.class );
+			}
+			catch ( NoSuchMethodException e )
+			{
+				System.out.println( "[RunitePkMiner] This client cannot set the autocast spell - "
+					+ "autocast will repeat the last spell cast by hand. Update the client." );
+			}
+		}
+
+		if ( setAutocastSpell == null )
+		{
+			return;
+		}
+
+		try
+		{
+			setAutocastSpell.invoke( this, spell );
+		}
+		catch ( Exception e )
+		{
+			setAutocastSpell = null;
+		}
+	}
+
 	private void aimAt( int player, int npc )
 	{
 		if ( player != -1 )
@@ -918,15 +1137,24 @@ public final class RunitePkMiner extends Script
 			{
 				openOn( player );
 				magePlayer( player, CLAWS );
+				autocastWith( CLAWS );
 				SetAutocast( true );
 			}
 		}
-		else if ( npc != -1 && fightKind != 1 )
+		else if ( npc != -1 && fightKind != 1 && getNpcId( npc ) == DEADLY_RED )
 		{
+			int spell = npcSpell();
+
 			fightKind = 1;
 			fightPid  = -1;
-			mageNpc( npc, CLAWS );
-			SetAutocast( true );
+
+			if ( spell != -1 )
+			{
+				npcSpell = spell;
+				mageNpc( npc, spell );
+				autocastWith( spell );
+				SetAutocast( true );
+			}
 		}
 	}
 
@@ -941,7 +1169,17 @@ public final class RunitePkMiner extends Script
 
 	private int fightPlayer( int index )
 	{
-		if ( fightKind != 2 || fightPid != getPlayerPID( index ) )
+		/*
+		 * One cast per fight, not one per tick. The cast is what hands the
+		 * client's autocast its spell and target; from then on autocast
+		 * fires on the server's own cooldown and picks up whoever we are
+		 * locked in combat with. Casting by hand on top of it lands between
+		 * its shots and the server answers "You must wait another second"
+		 * - a cast lost, not a cast added.
+		 */
+		boolean fresh = fightKind != 2 || fightPid != getPlayerPID( index );
+
+		if ( fresh )
 		{
 			openOn( index );
 		}
@@ -964,14 +1202,27 @@ public final class RunitePkMiner extends Script
 			return panicOut( "out of runes in a player fight" );
 		}
 
-		magePlayer( index, CLAWS );
+		if ( fresh )
+		{
+			magePlayer( index, CLAWS );
+		}
+
+		autocastWith( CLAWS );
 		SetAutocast( true );
 		return random( 900, 1200 );
 	}
 
 	private int fightNpc( int index )
 	{
-		if ( fightKind != 1 )
+		if ( getNpcId( index ) != DEADLY_RED )
+		{
+			return breakOff( index );
+		}
+
+		/* One cast per fight - see fightPlayer(). */
+		boolean fresh = fightKind != 1;
+
+		if ( fresh )
 		{
 			fightKind = 1;
 			fightPid  = -1;
@@ -995,14 +1246,171 @@ public final class RunitePkMiner extends Script
 			dropPrayer( PARALYZE );
 		}
 
-		if ( casts() < 1 )
+		/*
+		 * Recast when the spell autocast is repeating has run dry, not only
+		 * when the fight is new. Autocast repeats the last spell cast; the
+		 * death rune that ran out mid-fight would leave it failing every
+		 * shot at a monster that is still swinging. A fresh cast with the
+		 * next spell down is what moves it on.
+		 */
+		boolean dry = npcSpell != -1 && ! canCastSpell( npcSpell );
+
+		if ( fresh || dry || npcSpell == -1 )
 		{
-			return panicOut( "out of runes in a monster fight" );
+			int spell = npcSpell();
+
+			if ( spell == -1 )
+			{
+				return panicOut( "out of runes in a monster fight" );
+			}
+
+			if ( dry )
+			{
+				System.out.println( "[RunitePkMiner] " + spellName( npcSpell ) + " is out of runes mid-fight - "
+					+ spellName( spell ) + " from here." );
+			}
+
+			npcSpell = spell;
+			mageNpc( index, spell );
 		}
 
-		mageNpc( index, CLAWS );
+		autocastWith( npcSpell );
 		SetAutocast( true );
 		return random( 900, 1200 );
+	}
+
+	/**
+	 * Walk out of a fight with anything that is not a deadly red spider.
+	 *
+	 * The spiders are the only monsters worth killing: they live on the
+	 * rocks, so one left standing is still there for the next swing of the
+	 * pickaxe. Everything else on the way caught the run in passing, and
+	 * winning that fight buys nothing - it costs runes and minutes, and a
+	 * run locked in combat is the easiest target in the wilderness. Classic
+	 * refuses a retreat for the first three rounds, so the flee is asked for
+	 * every tick until the server lets it go. Paralyze monster covers those
+	 * three rounds.
+	 *
+	 * Autocast has to be off for this. It walks to its target before every
+	 * cast, so with it on, each retreat is undone a second later by the
+	 * staff walking the run back into the monster.
+	 *
+	 * Once out, it returns 0 so the trip carries on at once: standing beside
+	 * the thing is how it starts the next fight. The wary walk steps away
+	 * from it from there.
+	 */
+	private int breakOff( int index )
+	{
+		if ( fightKind != 1 )
+		{
+			fightKind = 1;
+			fightPid  = -1;
+			brokeOffNoted = false;
+		}
+
+		lootX = -1;
+		lootY = -1;
+
+		SetAutocast( false );
+
+		if ( ! inCombat() )
+		{
+			return 0;
+		}
+
+		if ( prayerFraction() > 0.25D )
+		{
+			wantPrayer( new int[] { PARALYZE } );
+		}
+
+		if ( ! brokeOffNoted )
+		{
+			brokeOffNoted = true;
+			System.out.println( "[RunitePkMiner] Caught by a " + getNpcName( index ) + " at " + getX() + "," + getY()
+				+ " - retreating once the three rounds are up, not fighting it." );
+		}
+
+		brokeOffAt = System.currentTimeMillis();
+		FleeCombat();
+		return random( 600, 900 );
+	}
+
+	/**
+	 * The spell for a monster: the best fire spell the pack and the magic
+	 * level allow, then Claws, then -1 for nothing at all.
+	 */
+	private int npcSpell()
+	{
+		for ( int i = 0; i < NPC_SPELLS.length; i++ )
+		{
+			if ( canCastSpell( NPC_SPELLS[i] ) )
+			{
+				return NPC_SPELLS[i];
+			}
+		}
+
+		return canCastSpell( CLAWS ) ? CLAWS : -1;
+	}
+
+	/**
+	 * Which of death, chaos or mind to carry: the best one the level can
+	 * use that is in the pack or, with the bank open, in the bank. -1 when
+	 * there is none of any, which leaves monsters to Claws.
+	 */
+	private int npcRune()
+	{
+		for ( int i = 0; i < NPC_RUNES.length; i++ )
+		{
+			if ( getLevel( MAGIC ) < NPC_LEVELS[i] )
+			{
+				continue;
+			}
+
+			if ( isBanking() && bankCount( NPC_RUNES[i] ) > 0 )
+			{
+				return NPC_RUNES[i];
+			}
+
+			if ( getInventoryCount( NPC_RUNES[i] ) > 0 )
+			{
+				return NPC_RUNES[i];
+			}
+		}
+
+		return -1;
+	}
+
+	private static String spellName( int spell )
+	{
+		switch ( spell )
+		{
+			case 32: return "Fire Blast";
+			case 17: return "Fire Bolt";
+			case 6:  return "Fire Strike";
+			case CLAWS: return "Claws of Guthix";
+			default: return "spell " + spell;
+		}
+	}
+
+	/** Monster casts in hand on the best fire spell carried. */
+	private int npcCasts()
+	{
+		int air  = getInventoryCount( AIR );
+		int fire = getInventoryCount( FIRE );
+		int[] airPer  = { 4, 3, 2 };
+		int[] firePer = { 5, 4, 3 };
+
+		for ( int i = 0; i < NPC_RUNES.length; i++ )
+		{
+			int extra = getInventoryCount( NPC_RUNES[i] );
+
+			if ( extra > 0 && getLevel( MAGIC ) >= NPC_LEVELS[i] )
+			{
+				return Math.min( extra, Math.min( air / airPer[i], fire / firePer[i] ) );
+			}
+		}
+
+		return 0;
 	}
 
 	/**
@@ -1563,6 +1971,18 @@ public final class RunitePkMiner extends Script
 	 * position first so the boolean only ever decides what to do next rather
 	 * than where the run is.
 	 */
+	/*
+	 * Switch this trip to the guild, and write it down. A switch kept only
+	 * in the field is undone by the next hop - the fresh copy reads "wild"
+	 * from NEXT_KEY, decides the guild half is already done, and rubs home
+	 * from the basement with the guild ore still owed on the other worlds.
+	 */
+	private void goGuild()
+	{
+		wildTrip = false;
+		System.setProperty( NEXT_KEY, "guild" );
+	}
+
 	private int work()
 	{
 		if ( ! atBank() )
@@ -1571,6 +1991,10 @@ public final class RunitePkMiner extends Script
 		}
 		else
 		{
+			/* Whatever was swept is behind the run now; the next site
+			   starts over on every world. */
+			clearSweep();
+
 			if ( ! banked )
 			{
 				return useBank();
@@ -1607,7 +2031,7 @@ public final class RunitePkMiner extends Script
 		{
 			if ( nearGuild() && getInventoryCount( PICKAXE ) > 0 )
 			{
-				wildTrip = false;
+				goGuild();
 				return guild();
 			}
 
@@ -1637,17 +2061,27 @@ public final class RunitePkMiner extends Script
 		 */
 		if ( wildTrip && clawsLocked )
 		{
-			wildTrip = false;
+			goGuild();
 		}
 
 		if ( wildTrip && heldAmulet() != AMULET_CHARGED )
 		{
 			note( "Amulet is not charged - taking the guild trip first and dipping it at the fountain." );
-			wildTrip = false;
+			goGuild();
 		}
 
+		/*
+		 * Standing in the wilderness says which trip this is, and it has to
+		 * be written down here. A hop is a fresh login with a fresh copy of
+		 * this class, so a sweep that hops at the rocks arrives on its last
+		 * world with wildTrip back at its default of false - and the bank
+		 * flip then turned that "false" into a second wilderness trip, the
+		 * run walking north again with the guild never visited.
+		 */
 		if ( inWild() )
 		{
+			wildTrip = true;
+			System.setProperty( NEXT_KEY, "wild" );
 			return wilderness();
 		}
 
@@ -1682,6 +2116,8 @@ public final class RunitePkMiner extends Script
 		 */
 		if ( retreating() )
 		{
+			farVisit = false;
+
 			if ( getY() >= RUB_ROW )
 			{
 				return rub();
@@ -1693,12 +2129,56 @@ public final class RunitePkMiner extends Script
 		if ( atWildRocks() )
 		{
 			reachedWork = true;
+			farVisit = false;
 			return mineWild();
+		}
+
+		if ( atWildFar() )
+		{
+			reachedWork = true;
+
+			/* A fresh world's rocks are unknown from here; go and look
+			   before this world is counted as swept. */
+			if ( getWorld() != farWorld )
+			{
+				farVisit = false;
+				return walkTile( WILD_WAIT_X, WILD_WAIT_Y );
+			}
+
+			int hop = hopOn( SITE_WILD );
+
+			if ( hop > 0 )
+			{
+				return hop;
+			}
+
+			/* Every world done: back to where the rocks can be seen coming
+			   back. */
+			farVisit = false;
+			return walkTile( WILD_WAIT_X, WILD_WAIT_Y );
 		}
 
 		if ( waitingWild() )
 		{
 			reachedWork = true;
+
+			if ( System.currentTimeMillis() - attackedAt < HOP_QUIET_MS && ! inCombat() )
+			{
+				note( "Spiders will not leave the wait tile alone - backing off west to hop." );
+				farVisit = true;
+				farWorld = getWorld();
+				return walkTile( WILD_FAR_X, WILD_FAR_Y );
+			}
+
+			/* Spent here; the next world's pair, if there is one. The wait
+			   tile is the place to hop from because the spiders are not on
+			   it, and a fight is the one thing that pins a run to a world. */
+			int hop = hopOn( SITE_WILD );
+
+			if ( hop > 0 )
+			{
+				return hop;
+			}
 
 			/* Both rocks out and we are standing clear of the spiders. */
 			note( "Both wilderness rocks are out - waiting west of the spiders for the respawn." );
@@ -1725,6 +2205,14 @@ public final class RunitePkMiner extends Script
 		if ( getEmptySlots() < 1 )
 		{
 			return true;
+		}
+
+		/* Two ore was enough when there was one pair to take them from.
+		   With more worlds the trip is the whole sweep: both rocks on
+		   every world, however long the last of them takes to come back. */
+		if ( getWorlds().length > 1 )
+		{
+			return sweepDone( SITE_WILD );
 		}
 
 		return ( getInventoryCount( RUNITE_ORE ) >= 2 || bothWildRocksMined() );
@@ -1767,10 +2255,15 @@ public final class RunitePkMiner extends Script
 		return walkTile( WILD_WAIT_X, WILD_WAIT_Y );
 	}
 
-	/** Standing at the wait tile with nothing yet to mine. */
+	/*
+	 * Near the wait tile, not exactly on it. A walk that ends a tile short -
+	 * another body in the way, a step cut off by a swing - used to fail the
+	 * exact check, send the run back up the route to the rocks, find them
+	 * empty, and walk it out again, back and forth with nothing ever hopping.
+	 */
 	private boolean waitingWild()
 	{
-		if ( getX() != WILD_WAIT_X || getY() != WILD_WAIT_Y )
+		if ( Math.abs( getX() - WILD_WAIT_X ) > 2 || Math.abs( getY() - WILD_WAIT_Y ) > 2 )
 		{
 			return false;
 		}
@@ -1887,7 +2380,14 @@ public final class RunitePkMiner extends Script
 			return true;
 		}
 
-		return getInventoryCount( RUNITE_ORE ) >= 1 || getEmptySlots() < 1 || casts() < 1;
+		if ( getEmptySlots() < 1 || casts() < 1 )
+		{
+			return true;
+		}
+
+		/* One ore per world, and the trip is not over until every world
+		   has given its one. */
+		return sweepDone( SITE_GUILD ) && getInventoryCount( RUNITE_ORE ) >= 1;
 	}
 
 	private int mineGuild()
@@ -1903,6 +2403,13 @@ public final class RunitePkMiner extends Script
 			return random( 750, 950 );
 		}
 
+		int hop = hopOn( SITE_GUILD );
+
+		if ( hop > 0 )
+		{
+			return hop;
+		}
+
 		/*
 		 * Fifteen minutes beside one rock, with nothing in the basement that
 		 * wants to fight - so this is the one wait the run can spend
@@ -1911,6 +2418,234 @@ public final class RunitePkMiner extends Script
 		 */
 		note( "Guild rock mined out - waiting on the respawn." );
 		return random( 2000, 3000 );
+	}
+
+	/* --------------------------------------------------------- world sweep */
+
+	/*
+	 * The world sweep, and the rule it runs on: a site is not left until
+	 * every world has given up everything it has. That is one ore a world
+	 * at the guild and two - both rocks - in the wilderness.
+	 *
+	 * The old sweep counted a world as done the moment its rock was seen
+	 * to be out, so a sweep that arrived a minute before the respawns
+	 * hopped through all three worlds, found one rock up, and went home
+	 * with one ore - then did the same at the other site, so each visit
+	 * landed just before the rocks came back, all night. A rock that is
+	 * out here is out on the other worlds too, because they were all
+	 * mined within a minute of each other on the last visit; the answer is
+	 * to stand and wait for it, not to walk to the other site and back.
+	 *
+	 * Bookkeeping lives in a system property because a hop is a fresh
+	 * login with a fresh copy of this class. It is cleared at the bank.
+	 */
+	private static final String GOT_KEY = "RunitePkMiner.got";
+
+	private static int perWorld( String site )
+	{
+		return SITE_WILD.equals( site ) ? 2 : 1;
+	}
+
+	/** Ore taken at this site on this world since the sweep began. */
+	private static int got( String site, int world )
+	{
+		String[] parts = ( System.getProperty( GOT_KEY, "" ) + "|" ).split( "\\|", -1 );
+
+		if ( ! site.equals( parts[0] ) )
+		{
+			return 0;
+		}
+
+		for ( String entry : parts[1].split( "," ) )
+		{
+			int eq = entry.indexOf( '=' );
+
+			if ( eq > 0 && entry.substring( 0, eq ).equals( String.valueOf( world ) ) )
+			{
+				return Integer.parseInt( entry.substring( eq + 1 ) );
+			}
+		}
+
+		return 0;
+	}
+
+	private void gotOne( String site )
+	{
+		int[] worlds = getWorlds();
+		StringBuilder out = new StringBuilder();
+
+		for ( int world : worlds )
+		{
+			int n = got( site, world ) + ( world == getWorld() ? 1 : 0 );
+
+			if ( n > 0 )
+			{
+				out.append( out.length() == 0 ? "" : "," ).append( world ).append( '=' ).append( n );
+			}
+		}
+
+		System.setProperty( GOT_KEY, site + "|" + out );
+	}
+
+	private boolean worldDone( String site, int world )
+	{
+		return got( site, world ) >= perWorld( site );
+	}
+
+	/**
+	 * Hop on, or stay and wait. Returns a tick while a hop is under way and
+	 * zero when the answer is to stay where we are - either this world
+	 * still owes ore and its rock is coming back, or every world is done
+	 * and the caller is about to leave.
+	 *
+	 * Where to go: a world not yet looked at this sweep first, since its
+	 * rock may well be up; then any world still owing, but only once this
+	 * one has paid. A world that owes ore and is out is waited on here.
+	 */
+	private int hopOn( String site )
+	{
+		int[] worlds = getWorlds();
+
+		if ( worlds.length < 2 )
+		{
+			return 0;
+		}
+
+		if ( ! settled() )
+		{
+			return random( 600, 900 );
+		}
+
+		String[] sweep = sweepFor( site );
+		sweep[1] = withWorld( sweep[1], getWorld() );
+		saveSweep( sweep );
+
+		int next = -1;
+
+		for ( int world : worlds )
+		{
+			if ( world != getWorld() && ! worldDone( site, world ) && ! hasWorld( sweep[1], world ) )
+			{
+				next = world;
+				break;
+			}
+		}
+
+		if ( next == -1 && worldDone( site, getWorld() ) )
+		{
+			for ( int world : worlds )
+			{
+				if ( world != getWorld() && ! worldDone( site, world ) )
+				{
+					next = world;
+					break;
+				}
+			}
+		}
+
+		if ( next == -1 )
+		{
+			return 0;
+		}
+
+		if ( inCombat() || System.currentTimeMillis() - attackedAt < HOP_QUIET_MS )
+		{
+			return random( 1000, 1500 );
+		}
+
+		/*
+		 * The wilderness logout rule: seven seconds without moving, or the
+		 * server refuses it ("Please stand still for 7 seconds..."). A hop
+		 * is a logout, so the same wait applies, with a second of slack.
+		 */
+		if ( getX() != stillX || getY() != stillY )
+		{
+			stillX = getX();
+			stillY = getY();
+			stillSince = System.currentTimeMillis();
+		}
+
+		if ( inWild() && System.currentTimeMillis() - stillSince < 8000L )
+		{
+			return random( 1000, 1500 );
+		}
+
+		System.out.println( "[RunitePkMiner] World " + getWorld() + " " + site + ": "
+			+ got( site, getWorld() ) + " of " + perWorld( site ) + " - hopping to world " + next + "." );
+		hop( next );
+		return random( 5000, 6000 );
+	}
+
+	/** Has every world given up its ore at this site? True with one world. */
+	private boolean sweepDone( String site )
+	{
+		int[] worlds = getWorlds();
+
+		if ( worlds.length < 2 )
+		{
+			return true;
+		}
+
+		for ( int world : worlds )
+		{
+			if ( ! worldDone( site, world ) )
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/** Long enough on this world to believe what it shows. */
+	private boolean settled()
+	{
+		if ( getWorld() != seenWorld )
+		{
+			seenWorld = getWorld();
+			settledAt = System.currentTimeMillis() + SETTLE_MS;
+		}
+
+		return System.currentTimeMillis() >= settledAt;
+	}
+
+	/** The sweep for this site; a sweep for the other site is a new one. */
+	private static String[] sweepFor( String site )
+	{
+		String[] sweep = ( System.getProperty( SWEEP_KEY, "" ) + "||" ).split( "\\|", -1 );
+
+		if ( ! site.equals( sweep[0] ) )
+		{
+			return new String[] { site, "", "" };
+		}
+
+		return new String[] { sweep[0], sweep[1], sweep[2] };
+	}
+
+	private static void saveSweep( String[] sweep )
+	{
+		System.setProperty( SWEEP_KEY, sweep[0] + "|" + sweep[1] + "|" + sweep[2] );
+	}
+
+	private static void clearSweep()
+	{
+		System.clearProperty( SWEEP_KEY );
+		System.clearProperty( GOT_KEY );
+	}
+
+	private static boolean hasWorld( String list, int world )
+	{
+		return ( "," + list + "," ).contains( "," + world + "," );
+	}
+
+	private static String withWorld( String list, int world )
+	{
+		if ( hasWorld( list, world ) )
+		{
+			return list;
+		}
+
+		return list.length() == 0 ? String.valueOf( world ) : list + "," + world;
 	}
 
 	/* ------------------------------------------------------------ homeward */
@@ -2023,6 +2758,19 @@ public final class RunitePkMiner extends Script
 		 * reaches. Without the distance gate the run stands at the door
 		 * talking to a banker two rooms away and never arrives.
 		 */
+		/*
+		 * Inside first. The bank zone runs out to the corner at 212,447,
+		 * which is outside the wall, and from there a banker is well inside
+		 * four tiles - so the run stood against the wall clicking a banker
+		 * it could not reach until the banker wandered off. Talking only
+		 * from beside 217,450, the tile every route into the bank ends on,
+		 * means the counter is between us and the banker and nothing else.
+		 */
+		if ( distanceTo( EDGE_LEG[0][0], EDGE_LEG[0][1] ) > 1 )
+		{
+			return walkTile( EDGE_LEG[0][0], EDGE_LEG[0][1] );
+		}
+
 		if ( banker[0] != -1 && distanceTo( getNpcX( banker[0] ), getNpcY( banker[0] ) ) <= 4 )
 		{
 			talkToNpc( banker[0] );
@@ -2042,6 +2790,17 @@ public final class RunitePkMiner extends Script
 	 */
 	private int doBank()
 	{
+		/*
+		 * Ore in the pack is proof this trip got to its rock, whatever this
+		 * copy of the script remembers. A run restarted on the way home
+		 * never set reachedWork itself, so without this it banked the ore
+		 * and went back to the same site instead of on to the other one.
+		 */
+		if ( getInventoryCount( RUNITE_ORE ) > 0 )
+		{
+			reachedWork = true;
+		}
+
 		int junk = junkSlot();
 
 		if ( junk != -1 )
@@ -2103,12 +2862,27 @@ public final class RunitePkMiner extends Script
 			noAmulet = false;
 		}
 
-		int[] stock = { AIR, BLOOD, FIRE, LOBSTER };
-		int[] want  = { AIR_STOCK, BLOOD_STOCK, FIRE_STOCK, FOOD_STOCK };
+		/* The monster rune goes in before the food, so the food count
+		   sees the slot it takes. */
+		int npcRune = npcRune();
+		int[] stock = { AIR, BLOOD, FIRE, npcRune, LOBSTER };
+		int[] want  = { AIR_STOCK, BLOOD_STOCK, FIRE_STOCK, NPC_RUNE_STOCK, foodStock() };
 
 		for ( int i = 0; i < stock.length; i++ )
 		{
+			if ( stock[i] == -1 )
+			{
+				continue;
+			}
+
 			int have = getInventoryCount( stock[i] );
+
+			/* Lobsters above the count are the slots the sweep needs. */
+			if ( stock[i] == LOBSTER && have > want[i] )
+			{
+				deposit( LOBSTER, have - want[i] );
+				return random( 1000, 1500 );
+			}
 
 			if ( have >= want[i] )
 			{
@@ -2178,6 +2952,7 @@ public final class RunitePkMiner extends Script
 			{
 				reachedWork = false;
 				wildTrip = ! wildTrip;
+				System.setProperty( NEXT_KEY, wildTrip ? "wild" : "guild" );
 			}
 		}
 
@@ -2195,6 +2970,7 @@ public final class RunitePkMiner extends Script
 	private int junkSlot()
 	{
 		int keepAmulet = heldAmulet();
+		int keepRune = npcRune();
 
 		boolean[] seen = new boolean[ WEARABLES.length ];
 		boolean pickSeen = false;
@@ -2210,7 +2986,7 @@ public final class RunitePkMiner extends Script
 				continue;
 			}
 
-			if ( id == AIR || id == BLOOD || id == FIRE || id == LOBSTER )
+			if ( id == AIR || id == BLOOD || id == FIRE || id == LOBSTER || id == keepRune )
 			{
 				continue;
 			}
@@ -2753,7 +3529,273 @@ public final class RunitePkMiner extends Script
 				: Math.max( nearest - 1, 0 );
 		}
 
+		if ( path == WILD_PATH )
+		{
+			return walkWary( path[next][0], path[next][1] );
+		}
+
 		return walkTile( path[next][0], path[next][1] );
+	}
+
+	/**
+	 * One step of the wilderness walk, taken round any monster on the line.
+	 *
+	 * The straight step first, if nothing aggressive is within CLEAR of it.
+	 * Otherwise a step to one side of the waypoint, as far as SKIRT_MAX,
+	 * picking the reachable one that keeps the most distance; the next step
+	 * comes back to the route on its own, because the route is followed by
+	 * nearest waypoint. A monster already within two tiles is backed away
+	 * from. Nothing works and it waits, but only for BLOCKED_MS.
+	 *
+	 * Not at the rocks. The spiders live on them, so there is no going
+	 * round - that is a fight to win and move on from, and the run is
+	 * already in Paralyze range of it.
+	 */
+	private int walkWary( int tx, int ty )
+	{
+		if ( atWildRocks() || ( tx >= 254 && tx <= 262 && ty >= 152 && ty <= 162 ) )
+		{
+			blockedSince = 0L;
+			return walkTile( tx, ty );
+		}
+
+		long now = System.currentTimeMillis();
+		int me = nearestDanger( getX(), getY() );
+
+		/*
+		 * Too close to plan a line past - every line out starts inside its
+		 * reach. Give ground first. This counts as being held up, so a
+		 * monster that follows cannot keep the run backing off for ever.
+		 */
+		if ( me >= 0 && me <= CLEAR && ( blockedSince == 0L || now - blockedSince <= BLOCKED_MS ) )
+		{
+			int[] away = stepAway();
+
+			if ( away != null )
+			{
+				if ( blockedSince == 0L )
+				{
+					blockedSince = now;
+				}
+
+				wary( "Backing off from a monster at " + away[2] + "," + away[3] + "." );
+				return walkTile( away[0], away[1] );
+			}
+		}
+
+		if ( lineClear( getX(), getY(), tx, ty ) )
+		{
+			blockedSince = 0L;
+			return walkTile( tx, ty );
+		}
+
+		/* Sideways to the direction of travel: (dy, -dx) and its mirror. */
+		int dx = Integer.signum( tx - getX() );
+		int dy = Integer.signum( ty - getY() );
+		int px = dy, py = -dx;
+
+		int bestX = -1, bestY = -1, bestGap = -1;
+
+		for ( int off = 2; off <= SKIRT_MAX; off++ )
+		{
+			for ( int side = -1; side <= 1; side += 2 )
+			{
+				int cx = tx + px * off * side;
+				int cy = ty + py * off * side;
+
+				if ( ! lineClear( getX(), getY(), cx, cy ) || ! isReachable( cx, cy ) )
+				{
+					continue;
+				}
+
+				int gap = nearestDanger( cx, cy );
+
+				if ( gap < 0 )
+				{
+					gap = 99;
+				}
+
+				if ( gap > bestGap )
+				{
+					bestGap = gap;
+					bestX = cx;
+					bestY = cy;
+				}
+			}
+		}
+
+		/*
+		 * The timer is not reset by a skirt, only by a clear straight line:
+		 * a skirt that keeps finding the same monster in the way would
+		 * otherwise dance round it indefinitely.
+		 */
+		if ( bestX != -1 && ( blockedSince == 0L || now - blockedSince <= BLOCKED_MS ) )
+		{
+			if ( blockedSince == 0L )
+			{
+				blockedSince = now;
+			}
+
+			wary( "Skirting a monster near " + tx + "," + ty + " by way of " + bestX + "," + bestY + "." );
+			return walkTile( bestX, bestY );
+		}
+
+		if ( blockedSince == 0L )
+		{
+			blockedSince = now;
+		}
+
+		if ( now - blockedSince > BLOCKED_MS )
+		{
+			wary( "A monster has sat on the route at " + tx + "," + ty + " for "
+				+ ( BLOCKED_MS / 1000L ) + "s - walking on through it." );
+			return walkTile( tx, ty );
+		}
+
+		wary( "Waiting for a monster to move off the route at " + tx + "," + ty + "." );
+		return random( 1200, 1800 );
+	}
+
+	/* The avoidance has its own log throttle, so a run of skirts cannot
+	   swallow a STUCK line that note() would otherwise have printed. */
+	private long waryTime = 0L;
+	private String waryLast = "";
+
+	private void wary( String message )
+	{
+		long now = System.currentTimeMillis();
+
+		if ( message.equals( waryLast ) && now - waryTime < 10000L )
+		{
+			return;
+		}
+
+		waryTime = now;
+		waryLast = message;
+		System.out.println( "[RunitePkMiner] " + message );
+	}
+
+	/** Is an aggressive monster that is free to fight in the way of this
+	    straight line? Checked a tile at a time along it. */
+	private boolean lineClear( int x1, int y1, int x2, int y2 )
+	{
+		int steps = Math.max( Math.abs( x2 - x1 ), Math.abs( y2 - y1 ) );
+
+		for ( int i = 0; i < countNpcs(); i++ )
+		{
+			if ( ! menacing( i ) )
+			{
+				continue;
+			}
+
+			int nx = getNpcX( i ), ny = getNpcY( i );
+
+			for ( int k = 0; k <= steps; k++ )
+			{
+				int sx = x1 + ( steps == 0 ? 0 : ( x2 - x1 ) * k / steps );
+				int sy = y1 + ( steps == 0 ? 0 : ( y2 - y1 ) * k / steps );
+
+				if ( Math.max( Math.abs( nx - sx ), Math.abs( ny - sy ) ) <= CLEAR )
+				{
+					return false;
+				}
+			}
+		}
+
+		return true;
+	}
+
+	/** Distance from (x,y) to the closest free aggressive monster, or -1. */
+	private int nearestDanger( int x, int y )
+	{
+		int best = -1;
+
+		for ( int i = 0; i < countNpcs(); i++ )
+		{
+			if ( ! menacing( i ) )
+			{
+				continue;
+			}
+
+			int d = Math.max( Math.abs( getNpcX( i ) - x ), Math.abs( getNpcY( i ) - y ) );
+
+			if ( best < 0 || d < best )
+			{
+				best = d;
+			}
+		}
+
+		return best;
+	}
+
+	/* On the list and not already busy with somebody else - a monster in a
+	   fight cannot start another one. */
+	private boolean menacing( int index )
+	{
+		if ( isNpcInCombat( index ) )
+		{
+			return false;
+		}
+
+		int id = getNpcId( index );
+
+		for ( int d : DANGER )
+		{
+			if ( d == id )
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/** A reachable tile three to five straight away from the nearest
+	    monster: { x, y, monsterX, monsterY }, or null. */
+	private int[] stepAway()
+	{
+		int near = -1, nearD = Integer.MAX_VALUE;
+
+		for ( int i = 0; i < countNpcs(); i++ )
+		{
+			if ( ! menacing( i ) )
+			{
+				continue;
+			}
+
+			int d = distanceTo( getNpcX( i ), getNpcY( i ) );
+
+			if ( d < nearD )
+			{
+				nearD = d;
+				near = i;
+			}
+		}
+
+		if ( near == -1 )
+		{
+			return null;
+		}
+
+		int nx = getNpcX( near ), ny = getNpcY( near );
+		int dx = Integer.signum( getX() - nx ), dy = Integer.signum( getY() - ny );
+
+		if ( dx == 0 && dy == 0 )
+		{
+			dx = 1;
+		}
+
+		for ( int step = 5; step >= 3; step-- )
+		{
+			int ax = getX() + dx * step, ay = getY() + dy * step;
+
+			if ( isReachable( ax, ay ) )
+			{
+				return new int[] { ax, ay, nx, ny };
+			}
+		}
+
+		return null;
 	}
 
 	/**
@@ -2886,6 +3928,12 @@ public final class RunitePkMiner extends Script
 		}
 
 		return false;
+	}
+
+	private boolean atWildFar()
+	{
+		return Math.abs( getX() - WILD_FAR_X ) <= 2 && Math.abs( getY() - WILD_FAR_Y ) <= 2
+			&& farVisit;
 	}
 
 	/** Index of a rock still standing on that tile, or -1. */
@@ -3081,6 +4129,7 @@ public final class RunitePkMiner extends Script
 		else if ( low.contains( "manage to obtain some" ) )
 		{
 			oreCount++;
+			gotOne( inWild() ? SITE_WILD : SITE_GUILD );
 		}
 		else if ( low.contains( "standing here" ) )
 		{
@@ -3161,7 +4210,7 @@ public final class RunitePkMiner extends Script
 		y += 15;
 		drawString( "XP: " + gained + " - " + (int) ( ( gained * 3600L ) / secs ) + " XP/Hr", x, y, 1, white );
 		y += 15;
-		drawString( "Casts: " + casts() + "  Food: " + getInventoryCount( LOBSTER ), x, y, 1, white );
+		drawString( "Claws: " + casts() + "  Monster casts: " + npcCasts() + "  Food: " + getInventoryCount( LOBSTER ), x, y, 1, white );
 		y += 15;
 		drawString( "Kills: " + killCount + "  Deaths: " + deathCount, x, y, 1,
 			deathCount > 0 ? red : white );
