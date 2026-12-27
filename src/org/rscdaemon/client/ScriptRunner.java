@@ -677,6 +677,15 @@ public final class ScriptRunner {
       this.sessionActive = true;
       this.saveLast();
       this.startedAt = System.currentTimeMillis();
+      /* The resume check reads "session active, script not running" as a
+         script that died -- and that is also exactly what a launch looks like
+         until the new thread is up and the script has flagged itself running.
+         A pump() landing in that gap started the script a second time, which
+         is invisible for most scripts and fatal for one that owns a socket.
+         Holding resumes off for the crash backoff closes the gap; a script
+         that really does die on its first breath waits the same 10 seconds
+         it would have anyway. */
+      this.resumeNotBefore = this.startedAt + RESUME_BACKOFF_MS;
 
       final Methods running = loaded;
       final String[] arguments = args;
