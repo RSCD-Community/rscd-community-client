@@ -51,6 +51,14 @@ public final class PureFeathers extends MerchantScript
 	 */
 	private static final int PRICE = 3;
 
+	/* With "bury=N" in the parameters the chickens' bones are buried as
+	   well, until prayer reaches N; after that they are left again. Prayer
+	   is the one combat stat a pure can raise without touching defence, and
+	   a chicken always drops bones, so the pen pays for it at no cost. */
+	private static final int BONES = 20;
+	private static final int PRAYER = 5;
+	private int buryTo, buried;
+
 
 	public PureFeathers( Extension ex )
 	{
@@ -121,6 +129,15 @@ public final class PureFeathers extends MerchantScript
 	{
 		moveTime = -1L;
 		swings   = 0;
+
+		for ( String p : ( params == null ? "" : params ).split( "[,\\s]+" ) )
+		{
+			if ( p.startsWith( "bury=" ) )
+			{
+				buryTo = Integer.parseInt( p.substring( 5 ) );
+				note( "Burying bones up to prayer " + buryTo + " (now " + getLevel( PRAYER ) + ")." );
+			}
+		}
 		note( "Desk open. Selling feathers at " + PRICE + "gp."
 			+ " Attack " + getLevel( ATTACK ) + ", strength " + getLevel( STRENGTH )
 			+ ", defence " + getLevel( DEFENSE ) + "." );
@@ -299,6 +316,23 @@ public final class PureFeathers extends MerchantScript
 	private boolean resting;
 
 	/**
+	 * Coins carried that send it up the road to bank them.
+	 *
+	 * A sale needs the buyer's coins, never the desk's own, and this desk dies
+	 * -- the Highwayman sees to that -- and a death keeps only the three best
+	 * items. Cash is never one of them. Ten thousand is three and a third
+	 * thousand feathers sold: rare enough that the walk costs nothing, small
+	 * enough that a grave costs little.
+	 */
+	private static final int CASH_RUN = 10000;
+
+	/** Bankers anywhere; Falador west is the only counter this ever visits. */
+	private static final int[] BANKERS = { 95, 224, 268, 485, 540, 617 };
+
+	/** Set once the takings are worth a trip, cleared once they are in. */
+	private boolean cashRun;
+
+	/**
 	 * What it does for a living, between customers.
 	 *
 	 * Everything is decided from where it is standing, what it is carrying and
@@ -306,9 +340,43 @@ public final class PureFeathers extends MerchantScript
 	 * where it left off. Nothing here is remembered across a restart because
 	 * nothing here needs to be.
 	 */
+	/* Once a minute, what the loop can see. A bot that stops working
+	   without a word is otherwise indistinguishable from one that is
+	   waiting on purpose, and the branch that stalls it is in here. */
+	private long pulseAt;
+	private String lastStepTo = "";
+
+	private void pulse()
+	{
+		long now = System.currentTimeMillis();
+
+		if ( now < pulseAt )
+		{
+			return;
+		}
+
+		pulseAt = now + 60000L;
+		int[] c = getNpcById( CHICKEN );
+		int[] f = getItemById( GOODS );
+		int[] b = getItemById( BONES );
+		System.out.println( "[PureFeathers] pulse " + getX() + "," + getY()
+			+ " pen=" + insidePen() + " combat=" + inCombat()
+			+ " npcs=" + countNpcs() + " chicken=" + c[0]
+			+ " feather=" + f[0] + "@" + f[1] + "," + f[2]
+			+ " bones=" + b[0] + "@" + b[1] + "," + b[2]
+			+ " bury=" + buryTo + " fat=" + getFatigue()
+			+ " hp=" + getCurrentLevel( HITS ) + "/" + getLevel( HITS )
+			+ " resting=" + resting + " cash=" + cashRun
+			+ " inv=" + getInventoryCount() + " swings=" + swings
+			+ " step=" + lastStepTo + ( lastStepError.length() > 0 ? " ERR " + lastStepError : "" ) );
+		lastStepError = "";
+	}
+
 	@Override
 	protected int work()
 	{
+		pulse();
+
 		if ( moveTime != -1L && System.currentTimeMillis() >= moveTime )
 		{
 			moveTime = -1L;
@@ -458,6 +526,11 @@ public final class PureFeathers extends MerchantScript
 			note( "Healed up - back to work." );
 		}
 
+		if ( cashRun || getInventoryCount( COINS ) >= CASH_RUN )
+		{
+			return bankTakings();
+		}
+
 		if ( ! insidePen() )
 		{
 			return goToWork();
@@ -474,6 +547,26 @@ public final class PureFeathers extends MerchantScript
 		{
 			pickupItem( feather[0], feather[1], feather[2] );
 			return random( 700, 1000 );
+		}
+
+		if ( burying() )
+		{
+			int slot = getInventoryIndex( BONES );
+
+			if ( slot != -1 )
+			{
+				buried++;
+				useItem( slot );   // Bury
+				return random( 1200, 1600 );
+			}
+
+			int[] pile = getItemById( BONES );
+
+			if ( pile[0] != -1 && insidePen( pile[1], pile[2] ) && getInventoryCount() < 30 )
+			{
+				pickupItem( pile[0], pile[1], pile[2] );
+				return random( 700, 1000 );
+			}
 		}
 
 		int[] chicken = getNpcById( CHICKEN );
@@ -496,7 +589,8 @@ public final class PureFeathers extends MerchantScript
 				note( swings + " attacks, " + getInventoryCount( GOODS )
 					+ " feathers, attack " + getLevel( ATTACK )
 					+ " strength " + getLevel( STRENGTH )
-					+ " defence " + getLevel( DEFENSE ) + "." );
+					+ " defence " + getLevel( DEFENSE )
+					+ ( buryTo > 0 ? " prayer " + getLevel( PRAYER ) + " buried " + buried : "" ) + "." );
 			}
 
 			return random( 1200, 1800 );
@@ -510,6 +604,17 @@ public final class PureFeathers extends MerchantScript
 		}
 
 		return random( 2000, 3000 );
+	}
+
+	private boolean burying()
+	{
+		if ( buryTo > 0 && getLevel( PRAYER ) >= buryTo )
+		{
+			note( "Prayer " + getLevel( PRAYER ) + " after " + buried + " bones - leaving bones from now on." );
+			buryTo = 0;
+		}
+
+		return buryTo > 0;
 	}
 
 	/** Eat the first food in the pack. False when there is none. */
@@ -585,6 +690,14 @@ public final class PureFeathers extends MerchantScript
 			return walkRoute( FIELD, false );
 		}
 
+		if ( distanceToRoute( STREET ) <= ROUTE_SLACK )
+		{
+			note( "Off the routes at " + getX() + "," + getY()
+				+ " but in the street east of the bank road - walking home." );
+			lostSince = 0L;
+			return walkRoute( STREET, false );
+		}
+
 		/* One line a minute, not one every five seconds. Last time this
 		   dead-ended it printed the same sentence four thousand seven hundred
 		   times and nobody saw it, because a message that repeats forever
@@ -647,15 +760,69 @@ public final class PureFeathers extends MerchantScript
 	 * tick. Fixing getStepCount itself would mean rebuilding and
 	 * redeploying the client jar.
 	 */
+	private String lastStepError = "";
+
+	/**
+	 * The pen gate, 274,603. Open (59) is how it is placed, but the pen works
+	 * best shut, with every chicken inside: the spawns stay packed together
+	 * and none is left outside the fence to be targeted and never reached.
+	 * Shut (60), it stands in the gap the bank road runs through, and a walk
+	 * the client cannot path is a walk it never sends -- the bot just stands
+	 * at the fence with its takings. So a step that cannot get there opens
+	 * the gate, and once through, the bot shuts it again behind itself.
+	 */
+	private static final int GATE_X = 274, GATE_Y = 603;
+	private static final int GATE_OPEN = 59, GATE_SHUT = 60;
+
+	/** Which side of the gate it opened from: -1 inside, +1 outside, 0 not ours. */
+	private int gateFrom;
+
+	private boolean gateWork( int x, int y )
+	{
+		if ( distanceTo( GATE_X, GATE_Y ) > 6 )
+		{
+			gateFrom = 0;
+			return false;
+		}
+
+		int gate = getObjectIdFromCoords( GATE_X, GATE_Y );
+		int side = Integer.signum( getX() - GATE_X );
+
+		if ( gateFrom != 0 && gate == GATE_OPEN && side == -gateFrom )
+		{
+			atObject( GATE_X, GATE_Y );
+			gateFrom = 0;
+			return true;
+		}
+
+		if ( gate == GATE_SHUT && side != 0 && ! isReachable( x, y ) )
+		{
+			atObject( GATE_X, GATE_Y );
+			gateFrom = side;
+			return true;
+		}
+
+		return false;
+	}
+
 	private void step( int x, int y )
 	{
+		lastStepTo = x + "," + y;
 		try
 		{
+			if ( gateWork( x, y ) )
+			{
+				return;
+			}
+
 			walkTo( x, y );
 		}
 		catch ( RuntimeException broken )
 		{
-			/* Sector mid-swap. Nothing to do but come back in a moment. */
+			/* Sector mid-swap, normally, and the next tick gets through. Said
+			   out loud because a walk that throws every time is otherwise a
+			   bot standing still in silence. */
+			lastStepError = "walk to " + x + "," + y + " threw " + broken;
 		}
 	}
 
@@ -796,11 +963,49 @@ public final class PureFeathers extends MerchantScript
 		if ( distanceToRoute( BED ) <= ROUTE_SLACK )
 		{
 			lostSince = 0L;
+
+			/*
+			 * A walk that goes nowhere. The client only sends a walk it can
+			 * path, so a shut door between here and the next waypoint turns
+			 * every step into nothing at all - no message, no movement - and
+			 * the fatigue branch sits above the chickens, so a bot that
+			 * cannot reach its bed also never swings again. It stood in the
+			 * pen like that for five hours. A minute without a tile of
+			 * progress means the bed is out of reach for now: pluck on
+			 * unlevelled, which is what fatigue costs anyway, and look again
+			 * in a quarter of an hour.
+			 */
+			long now = System.currentTimeMillis();
+
+			if ( now < bedBlockedUntil )
+			{
+				return CARRY_ON;
+			}
+
+			if ( getX() != bedWalkX || getY() != bedWalkY )
+			{
+				bedWalkX = getX();
+				bedWalkY = getY();
+				bedWalkSince = now;
+			}
+			else if ( now - bedWalkSince > 60000L )
+			{
+				bedBlockedUntil = now + 15L * 60000L;
+				bedWalkSince = now;
+				note( "No way to the bed from " + getX() + "," + getY()
+					+ " (a door shut?) - plucking on without levels, trying again in 15 min." );
+				return CARRY_ON;
+			}
+
 			return walkRoute( BED, true );
 		}
 
 		return CARRY_ON;
 	}
+
+	private long bedBlockedUntil;
+	private long bedWalkSince;
+	private int  bedWalkX = -1, bedWalkY = -1;
 
 	/*
 	 * The bed, the door into its room, and the tile the click is made from.
@@ -880,18 +1085,88 @@ public final class PureFeathers extends MerchantScript
 		{ 245, 588 }
 	};
 
+	/*
+	 * The Falador street east of the bank road. Found at 300,583 straight
+	 * after a rest, ten days stood at 302,581 through some thirteen hundred
+	 * idle logouts: sixteen steps from the road, twelve tiles from its
+	 * nearest flag against a slack of eight. Third displacement after a rest,
+	 * and still unexplained -- the bed handler moves nobody, and nothing here
+	 * walks east of x=290. Starts on the road, so walking it backwards hands
+	 * the bot to PATH.
+	 */
+	private static final int[][] STREET = {
+		{ 290, 580 }, { 293, 582 }, { 298, 582 }, { 302, 581 }
+	};
+
 	/* ---------------------------------------------------------- the bank -- */
 
 	/**
-	 * At the counter, which nothing here sets out to do -- the bed replaced
-	 * the sleeping-bag errand. This is the way back out if a bank window ever
-	 * does open: take anything useful that is in there and walk to work.
+	 * Walk the takings up to Falador west and talk to a banker; bankStep()
+	 * does the depositing once the window opens.
+	 *
+	 * A fight in progress is finished first -- walking off a chicken is
+	 * refused for three rounds anyway -- and anywhere off the road goes back
+	 * to work instead, which is the one route that knows how to find the road
+	 * from a strange place.
+	 */
+	private int bankTakings()
+	{
+		if ( ! cashRun )
+		{
+			cashRun = true;
+			note( "Carrying " + getInventoryCount( COINS )
+				+ "gp - taking it to the bank." );
+		}
+
+		if ( inCombat() )
+		{
+			return random( 900, 1400 );
+		}
+
+		int[] banker = getNpcByIdNotTalk( BANKERS );
+
+		/* Four tiles, as the miners learned: a banker seen through the wall
+		   from the street is not one it can talk to. */
+		if ( banker[0] != -1 && distanceTo( banker[1], banker[2] ) <= 4 )
+		{
+			talkToNpc( banker[0] );
+			return random( 3000, 4000 );
+		}
+
+		if ( distanceTo( PATH[0][0], PATH[0][1] ) <= 2 )
+		{
+			walkTo( 283 + random( 0, 1 ), 570 + random( 0, 1 ) );
+			return random( 1000, 1500 );
+		}
+
+		if ( distanceToRoute( PATH ) <= ROUTE_SLACK )
+		{
+			return walkRoute( PATH, false );
+		}
+
+		return goToWork();
+	}
+
+	/**
+	 * At the counter: the takings go in, then anything useful comes out and
+	 * it walks back to work.
 	 *
 	 * Feathers are never banked: stock() counts what is carried, so a feather
 	 * in here is a feather the desk will swear it does not have.
 	 */
 	private int bankStep()
 	{
+		int coins = getInventoryCount( COINS );
+
+		if ( coins > 0 )
+		{
+			note( "Banking " + coins + "gp of takings." );
+			deposit( COINS, coins );
+			return random( 1000, 1500 );
+		}
+
+		cashRun = false;
+
 		if ( getInventoryCount( SLEEPING_BAG ) < 1 && bankCount( SLEEPING_BAG ) > 0 )
 		{
 			withdraw( SLEEPING_BAG, 1 );
