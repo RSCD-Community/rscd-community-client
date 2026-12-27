@@ -196,6 +196,15 @@ public class B_Smithy extends Script {
                     if (current_key >= keys.length) {
                         current_key = 0;
                     }
+                    /* The top menu is known by sight, so the count is
+                       pinned to it rather than trusted. A counter left one
+                       step along by any stray menu answers the top with the
+                       second key, and for arrow heads that is "Make
+                       Weapon", "Sword", "Short Sword": steel spent on the
+                       wrong item, with nothing to show it went wrong. */
+                    if (getMenuIndex("Make Weapon") != -1) {
+                        current_key = 0;
+                    }
                     answer(keys[current_key]);
                     current_key = (current_key + 1) % keys.length;
                     smithing = System.currentTimeMillis();
