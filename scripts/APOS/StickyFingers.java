@@ -67,6 +67,30 @@ public final class StickyFingers extends Script
 	private boolean wasFighting;
 	private int farReadings;
 
+	/* Picks clicked since the server last said anything about a pocket. A
+	   pick that is answered resets it; one that is not means the server could
+	   not get us to the man, whatever our own pathfinder thinks. The client
+	   and server do not ship the same map, so isReachable() can call a man
+	   across the courtyard's east fence reachable when the server knows the
+	   fence is there. Without this the thief clicked him forever. */
+	private int unanswered;
+
+	/* Where the last unanswered man stood, and until when to leave anyone
+	   there alone. Walking home is not enough on its own: from the fence the
+	   bot gets a few tiles, the stranded man is still the nearest, and it
+	   walks straight back to him. Shunning the spot rather than the npc is
+	   deliberate -- the script API has no stable npc id, and the man tends
+	   to stay pinned against the wall that stopped us anyway. */
+	private int shunX = -1, shunY = -1;
+
+	/* Where we stood for the last pick. A click that walks us somewhere is
+	   being acted on, just slowly -- a man ten tiles off takes more than four
+	   clicks to reach -- so only clicks made standing still count as
+	   unanswered. A stall at the fence never moves us at all. Counting the
+	   walking ones gave up on two far men for every walled one. */
+	private int clickX = -1, clickY = -1;
+	private long shunUntil;
+
 	/** Prayer level to bury bones up to; 0 leaves bones on the floor. */
 	private int buryTo;
 
@@ -275,6 +299,27 @@ public final class StickyFingers extends Script
 			return random( 1500, 2500 );
 		}
 
+		if ( unanswered >= 4 )
+		{
+			log( "No answer to " + unanswered + " picks on the man at " + getNpcX( man ) + "," + getNpcY( man )
+				+ " from " + getX() + "," + getY() + " - walking home." );
+			unanswered = 0;
+			shunX = getNpcX( man );
+			shunY = getNpcY( man );
+			shunUntil = System.currentTimeMillis() + 60000L;
+			walkTo( HOME_X, HOME_Y );
+			actionTime = System.currentTimeMillis() + 5000L;
+			return random( 1500, 2000 );
+		}
+
+		if ( getX() != clickX || getY() != clickY )
+		{
+			unanswered = 0;
+			clickX = getX();
+			clickY = getY();
+		}
+
+		unanswered++;
 		thieveNpc( man );
 		actionTime = System.currentTimeMillis() + 1200L;
 		return random( 1300, 1700 );
@@ -300,9 +345,22 @@ public final class StickyFingers extends Script
 				continue;
 			}
 
+			if ( System.currentTimeMillis() < shunUntil
+				&& Math.abs( getNpcX( i ) - shunX ) <= 1 && Math.abs( getNpcY( i ) - shunY ) <= 1 )
+			{
+				continue;
+			}
+
 			int d = distanceTo( getNpcX( i ), getNpcY( i ) );
 
-			if ( d < bestD && ( d <= 1 || isReachable( getNpcX( i ), getNpcY( i ) ) ) )
+			/* One tile away is not the same as reachable. The courtyard's east
+			   fence runs between 135 and 136 at y 631-633, and a man standing
+			   just the other side of it is one step off and unpickable: the
+			   click goes out, the server can't path round, nothing comes back,
+			   and the bot clicks him again until he wanders off. That froze
+			   the thief for 18 minutes. Only our own tile is safe to take on
+			   trust; everything else goes through the pathfinder. */
+			if ( d < bestD && ( d == 0 || isReachable( getNpcX( i ), getNpcY( i ) ) ) )
 			{
 				best = i;
 				bestD = d;
@@ -354,6 +412,11 @@ public final class StickyFingers extends Script
 		if ( message.indexOf( "@" ) == 0 && message.length() > 5 )
 		{
 			message = message.substring( 5 );
+		}
+
+		if ( message.startsWith( "You pick the" ) || message.startsWith( "You fail to pick" ) )
+		{
+			unanswered = 0;
 		}
 
 		if ( message.startsWith( "You pick the" ) )
